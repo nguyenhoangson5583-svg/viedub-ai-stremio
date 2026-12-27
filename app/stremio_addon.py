@@ -188,7 +188,7 @@ async def ensure_job_ready(job: DubJob) -> DubJob:
 async def _fetch_upstream_streams(upstream_base: str, media_type: str, video_id: str) -> list[dict[str, Any]]:
     url = f"{upstream_base}/stream/{media_type}/{video_id}.json"
     try:
-        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=8.5, follow_redirects=True) as client:
             resp = await client.get(url, headers={"User-Agent": "VieDubAI-Stremio/1.0"})
             if resp.status_code != 200:
                 return []
@@ -197,6 +197,30 @@ async def _fetch_upstream_streams(upstream_base: str, media_type: str, video_id:
             return streams if isinstance(streams, list) else []
     except Exception:
         return []
+
+
+def _effective_request_base(request: Request) -> str:
+    """Respect Render/Cloudflare reverse-proxy HTTPS header even if PUBLIC_URL is unset."""
+    if settings.public_url:
+        return settings.public_url
+    proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    host = request.headers.get("x-forwarded-host", "").split(",")[0].strip() or request.headers.get("host", "")
+    if proto in {"http", "https"} and host:
+        return f"{proto}://{host}".rstrip("/")
+    return get_base_url(str(request.base_url))
+
+
+def _is_likely_webpage_url(url: str) -> bool:
+    low = url.lower()
+    return any(
+        token in low
+        for token in (
+            "hubcloud.mov/drive/",
+            "hubcloud.dad/drive/",
+            "drive.google.com/file/",
+            "pixeldrain.com/u/",
+        )
+    )
 
 
 async def _fetch_all_upstream_streams(
@@ -233,33 +257,49 @@ async def _handle_stream_request(
     raw_cfg: dict[str, Any],
 ) -> JSONResponse:
     cfg = _effective_cfg(raw_cfg)
-    base_url = get_base_url(str(request.base_url))
+    base_url = _effective_request_base(request)
     upstream_streams = await _fetch_all_upstream_streams(cfg["upstreams"], media_type, video_id)
 
-    result_streams: list[dict[str, Any]] = []
-    for s in upstream_streams[:20]:
+    native_dubs: list[dict[str, Any]] = []
+    ai_dubs_direct: list[dict[str, Any]] = []
+    ai_dubs_other: list[dict[str, Any]] = []
+    torrent_notes: list[dict[str, Any]] = []
+
+    for s in upstream_streams:
         name = str(s.get("name", ""))
         title = str(s.get("title") or s.get("description") or "")
         behavior = s.get("behaviorHints") or {}
         filename = str(behavior.get("filename", ""))
         direct_url = s.get("url")
+        info_hash = s.get("infoHash")
+
+        # Skip non-stream notices (donation banners, Discord links, empty items)
+        if not (isinstance(direct_url, str) and direct_url.startswith(("http://", "https://"))) and not info_hash:
+            continue
 
         detection = detect_dub_from_metadata(title=title, name=name, filename=filename)
-        if not detection.has_vietnamese_dub and isinstance(direct_url, str) and direct_url.startswith(("http://", "https://")):
-            probed = await probe_audio_tracks(direct_url, timeout_sec=6.0)
+        # Only run ffprobe on stream listing when explicitly opted in (saves RAM & prevents 502/timeouts on Render Free)
+        if (
+            settings.enable_stream_ffprobe
+            and not detection.has_vietnamese_dub
+            and isinstance(direct_url, str)
+            and direct_url.startswith(("http://", "https://"))
+            and not _is_likely_webpage_url(direct_url)
+        ):
+            probed = await probe_audio_tracks(direct_url, timeout_sec=4.0)
             if probed:
                 detection = probed
 
         if detection.has_vietnamese_dub:
-            # Already has native Vietnamese thuyết minh/lồng tiếng -> pass through untouched
             tagged = dict(s)
             tagged["name"] = f"✅ TM Gốc | {name or 'Stream'}"
             tagged["title"] = f"{title}\n{detection.reason}"
-            result_streams.append(tagged)
+            native_dubs.append(tagged)
             continue
 
-        # Needs AI thuyết minh
         if isinstance(direct_url, str) and direct_url.startswith(("http://", "https://")):
+            if _is_likely_webpage_url(direct_url):
+                continue
             jid = _job_id(media_type, video_id, direct_url, cfg["voice"])
             if jid not in JOBS:
                 JOBS[jid] = DubJob(
@@ -274,31 +314,37 @@ async def _handle_stream_request(
                 )
             play_url = f"{base_url}/play/{jid}"
             voice_label = "Hoài My" if "HoaiMy" in cfg["voice"] else "Nam Minh"
-            result_streams.append(
-                {
-                    "name": f"🎙️ VieDub AI ({voice_label})\n{name or 'HD'}",
-                    "title": (
-                        f"{title}\n"
-                        f"🤖 Tự động thuyết minh tiếng Việt ({voice_label}) • Giảm tiếng gốc còn {int(cfg['duck'] * 100)}%\n"
-                        f"🔎 {detection.reason}"
-                    ),
-                    "url": play_url,
-                    "behaviorHints": {
-                        "notWebReady": False,
-                        "bingeGroup": f"viedub-ai-{jid}",
-                    },
-                }
-            )
-        else:
-            # Torrent-only stream (cannot remix audio without Debrid/HTTP URL)
+            entry = {
+                "name": f"🎙️ VieDub AI ({voice_label})\n{name or 'HD'}",
+                "title": (
+                    f"{title}\n"
+                    f"🤖 Tự động thuyết minh tiếng Việt ({voice_label}) • Giảm tiếng gốc còn {int(cfg['duck'] * 100)}%\n"
+                    f"🔎 {detection.reason}"
+                ),
+                "url": play_url,
+                "behaviorHints": {
+                    "notWebReady": False,
+                    "bingeGroup": f"viedub-ai-{jid}",
+                },
+            }
+            if any(ext in direct_url.lower() for ext in (".mp4", ".mkv", ".m3u8", "r2.cloudflarestorage.com")):
+                ai_dubs_direct.append(entry)
+            else:
+                ai_dubs_other.append(entry)
+        elif info_hash and len(torrent_notes) < 2:
             tagged = dict(s)
             tagged["name"] = f"ℹ️ Cần Debrid/HTTP | {name or 'Torrent'}"
             tagged["title"] = (
                 f"{title}\n"
                 "Nguồn Torrent thuần không có link HTTP trực tiếp để trộn giọng AI thời gian thực.\n"
-                "Hãy kết nối addon nguồn có link HTTP (Torrentio+Debrid / WebStreamr) trong trang /configure."
+                "Hãy dùng nguồn HTTP (Torrentio+Debrid / AIOStreams / HDHub direct) để thuyết minh AI."
             )
-            result_streams.append(tagged)
+            torrent_notes.append(tagged)
+
+    # Show native Vietnamese dubs first, then direct playable AI dubs, then other HTTP AI dubs
+    result_streams = (native_dubs[:8] + ai_dubs_direct[:10] + ai_dubs_other[:6])
+    if not result_streams:
+        result_streams = torrent_notes
 
     return JSONResponse({"streams": result_streams})
 
