@@ -37,6 +37,7 @@ class Settings(BaseModel):
     gemini_model: str = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
     max_tts_concurrency: int = int(os.getenv("MAX_TTS_CONCURRENCY", "6"))
     max_cue_speed: float = float(os.getenv("MAX_CUE_SPEED", "1.35"))
+    enable_stream_ffprobe: bool = os.getenv("ENABLE_STREAM_FFPROBE", "0") == "1"
 
 
 settings = Settings()
