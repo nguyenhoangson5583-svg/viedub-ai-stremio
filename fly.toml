@@ -1,0 +1,25 @@
+app = "viedub-ai-stremio"
+primary_region = "sin"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  HOST = "0.0.0.0"
+  PORT = "7000"
+  DEFAULT_VOICE = "vi-VN-HoaiMyNeural"
+  DEFAULT_DUCK_VOLUME = "0.22"
+  DEFAULT_VOICE_VOLUME = "1.35"
+
+[http_service]
+  internal_port = 7000
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+  processes = ["app"]
+
+[[vm]]
+  memory = "512mb"
+  cpu_kind = "shared"
+  cpus = 1
