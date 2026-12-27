@@ -80,12 +80,29 @@ def _decode_config(config_b64: str | None) -> dict[str, Any]:
         return {}
 
 
+def _parse_upstream_urls(raw: str) -> list[str]:
+    """Parse one or multiple Stremio addon URLs separated by newline, comma, or semicolon."""
+    if not raw:
+        return [settings.upstream_stream_addon.rstrip("/")]
+    parts: list[str] = []
+    for chunk in raw.replace("\r", "\n").replace(";", "\n").replace(",", "\n").split("\n"):
+        cleaned = chunk.strip().rstrip("/")
+        if cleaned.lower().endswith("/manifest.json"):
+            cleaned = cleaned[: -len("/manifest.json")].rstrip("/")
+        if cleaned.startswith(("http://", "https://")) and cleaned not in parts:
+            parts.append(cleaned)
+    return parts or [settings.upstream_stream_addon.rstrip("/")]
+
+
 def _effective_cfg(raw_cfg: dict[str, Any]) -> dict[str, Any]:
+    raw_upstream = str(raw_cfg.get("upstream") or settings.upstream_stream_addon)
+    upstreams = _parse_upstream_urls(raw_upstream)
     return {
         "voice": raw_cfg.get("voice") if raw_cfg.get("voice") in VOICE_OPTIONS else settings.default_voice,
         "duck": float(raw_cfg.get("duck", settings.default_duck_volume)),
         "voiceVol": float(raw_cfg.get("voiceVol", settings.default_voice_volume)),
-        "upstream": str(raw_cfg.get("upstream") or settings.upstream_stream_addon).rstrip("/"),
+        "upstream": "\n".join(upstreams),
+        "upstreams": upstreams,
         "geminiKey": str(raw_cfg.get("geminiKey") or settings.gemini_api_key).strip(),
     }
 
@@ -182,6 +199,33 @@ async def _fetch_upstream_streams(upstream_base: str, media_type: str, video_id:
         return []
 
 
+async def _fetch_all_upstream_streams(
+    upstream_bases: list[str],
+    media_type: str,
+    video_id: str,
+) -> list[dict[str, Any]]:
+    """Query multiple upstream Stremio addons in parallel and merge unique streams."""
+    results = await asyncio.gather(
+        *(_fetch_upstream_streams(base, media_type, video_id) for base in upstream_bases),
+        return_exceptions=True,
+    )
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for res in results:
+        if not isinstance(res, list):
+            continue
+        for s in res:
+            if not isinstance(s, dict):
+                continue
+            dedupe_key = str(s.get("url") or s.get("infoHash") or "")
+            if dedupe_key:
+                if dedupe_key in seen:
+                    continue
+                seen.add(dedupe_key)
+            merged.append(s)
+    return merged
+
+
 async def _handle_stream_request(
     request: Request,
     media_type: str,
@@ -190,10 +234,10 @@ async def _handle_stream_request(
 ) -> JSONResponse:
     cfg = _effective_cfg(raw_cfg)
     base_url = get_base_url(str(request.base_url))
-    upstream_streams = await _fetch_upstream_streams(cfg["upstream"], media_type, video_id)
+    upstream_streams = await _fetch_all_upstream_streams(cfg["upstreams"], media_type, video_id)
 
     result_streams: list[dict[str, Any]] = []
-    for s in upstream_streams[:12]:
+    for s in upstream_streams[:20]:
         name = str(s.get("name", ""))
         title = str(s.get("title") or s.get("description") or "")
         behavior = s.get("behaviorHints") or {}
@@ -319,7 +363,8 @@ async def configure_page(request: Request, config_b64: str | None = None) -> HTM
   .card {{ background:rgba(18,26,43,.92); border:1px solid var(--line); border-radius:16px; padding:20px; box-shadow:0 12px 30px rgba(0,0,0,.35); }}
   .card h2 {{ margin:0 0 14px; font-size:17px; }}
   label {{ display:block; font-size:13px; color:var(--muted); margin:12px 0 6px; }}
-  input, select {{ width:100%; padding:10px 12px; border-radius:10px; border:1px solid var(--line); background:#0b1220; color:var(--text); font-size:14px; }}
+  input, select, textarea {{ width:100%; padding:10px 12px; border-radius:10px; border:1px solid var(--line); background:#0b1220; color:var(--text); font-size:14px; font-family:inherit; }}
+  textarea {{ resize:vertical; min-height:84px; line-height:1.45; }}
   .row {{ display:grid; grid-template-columns:1fr 1fr; gap:12px; }}
   .btn {{ display:inline-flex; align-items:center; justify-content:center; gap:8px; border:0; border-radius:10px; padding:11px 16px; font-weight:600; font-size:14px; cursor:pointer; transition:.15s; text-decoration:none; }}
   .btn-primary {{ background:linear-gradient(135deg,#0ea5e9,#6366f1); color:#fff; width:100%; margin-top:16px; }}
@@ -364,8 +409,9 @@ async def configure_page(request: Request, config_b64: str | None = None) -> HTM
         </div>
       </div>
 
-      <label for="upstream">Addon nguồn phim (Stremio Stream Addon URL)</label>
-      <input id="upstream" type="text" value="{cfg['upstream']}" placeholder="https://torrentio.strem.fun" />
+      <label for="upstream">Addon nguồn phim — hỗ trợ nhiều nguồn (mỗi dòng 1 URL hoặc cách nhau dấu phẩy)</label>
+      <textarea id="upstream" placeholder="https://torrentio.strem.fun&#10;https://comet.elfhosted.com/.../manifest.json">{cfg['upstream']}</textarea>
+      <div style="font-size:12px;color:#94a3b8;margin-top:4px">Tự động bỏ đuôi <code>/manifest.json</code> nếu có. Hệ thống gọi song song tất cả các nguồn và gộp kết quả.</div>
 
       <label for="geminiKey">Gemini API Key (tuỳ chọn — để dịch chuẩn điện ảnh hơn)</label>
       <input id="geminiKey" type="password" value="{cfg['geminiKey']}" placeholder="Để trống nếu muốn dùng dịch tự động miễn phí" />
@@ -410,7 +456,7 @@ function buildInstallLink() {{
     voice: document.getElementById('voice').value,
     duck: Math.max(0.05, Math.min(0.7, Number(document.getElementById('duck').value || 22) / 100)),
     voiceVol: Math.max(0.6, Math.min(2.2, Number(document.getElementById('voiceVol').value || 135) / 100)),
-    upstream: document.getElementById('upstream').value.trim().replace(/\\/+$/, ''),
+    upstream: document.getElementById('upstream').value.trim(),
     geminiKey: document.getElementById('geminiKey').value.trim(),
   }};
   const b64 = btoa(unescape(encodeURIComponent(JSON.stringify(cfg)))).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,'');
