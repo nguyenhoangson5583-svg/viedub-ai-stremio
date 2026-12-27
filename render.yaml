@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: viedub-ai-stremio
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /api/status
+    envVars:
+      - key: DEFAULT_VOICE
+        value: vi-VN-HoaiMyNeural
+      - key: DEFAULT_DUCK_VOLUME
+        value: "0.22"
+      - key: DEFAULT_VOICE_VOLUME
+        value: "1.35"
+      - key: UPSTREAM_STREAM_ADDON
+        value: https://torrentio.strem.fun
+      # Tuy chon: dien URL HTTPS cong khai sau khi deploy xong
+      # - key: PUBLIC_URL
+      #   value: https://viedub-ai-stremio.onrender.com
+      # Tuy chon: dien Gemini API Key de dich chuan dien anh
+      # - key: GEMINI_API_KEY
+      #   sync: false
