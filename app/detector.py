@@ -14,9 +14,9 @@ _VI_DUB_PATTERNS = re.compile(
     r"l[oồ]ng\s*ti[eế]ng|"
     r"\b(?:tm|lt)\b|"
     r"vietsub\s*\+\s*tm|"
-    r"vie(?:tnamese)?[\s._-]*(?:dub|audio|voice)|"
+    r"\bvie(?:tnamese)?[\s._-]*(?:dub|audio|voice)\b|"
     r"\bvn[\s._-]*(?:dub|audio)\b|"
-    r"dual[\s._-]*audio.*vie|"
+    r"dual[\s._-]*audio[^\n|]{0,20}\bvie\b|"
     r"🇻🇳\s*(?:thuyết|lồng|audio|dub)"
     r")",
     re.IGNORECASE,
