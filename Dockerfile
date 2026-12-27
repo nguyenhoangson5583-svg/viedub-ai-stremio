@@ -2,8 +2,7 @@ FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    HOST=0.0.0.0 \
-    PORT=7000
+    HOST=0.0.0.0
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
@@ -18,8 +17,8 @@ RUN pip install --no-cache-dir --upgrade pip \
 COPY app ./app
 COPY main.py .
 
-RUN mkdir -p /app/cache/subs /app/cache/tts /app/cache/audio /app/cache/demo
+RUN mkdir -p /app/cache/subs /app/cache/tts /app/cache/audio /app/cache/demo /app/cache/jobs
 
-EXPOSE 7000
+EXPOSE 10000
 
-CMD ["sh", "-c", "uvicorn app.stremio_addon:app --host 0.0.0.0 --port ${PORT:-7000}"]
+CMD ["sh", "-c", "uvicorn app.stremio_addon:app --host 0.0.0.0 --port ${PORT:-10000} --timeout-keep-alive 30"]

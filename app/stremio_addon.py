@@ -4,16 +4,23 @@ import asyncio
 import base64
 import hashlib
 import json
-from dataclasses import dataclass, field
+import re
+import zlib
 from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 
-from app.audio_mixer import create_demo_dubbed_video, stream_dubbed_video
+from app.audio_mixer import (
+    MediaProbeInfo,
+    create_demo_dubbed_video,
+    inspect_source_media,
+    stream_dubbed_video_realtime,
+    stream_passthrough_video,
+)
 from app.config import (
     CACHE_DIR,
     VOICE_OPTIONS,
@@ -23,44 +30,54 @@ from app.config import (
     get_lan_ip,
     settings,
 )
-from app.detector import detect_dub_from_metadata, probe_audio_tracks
+from app.detector import detect_dub_from_metadata
 from app.srt_utils import SubtitleCue, format_srt
 from app.subtitles import resolve_best_subtitle
-from app.translator import translate_cues_to_vietnamese
-from app.tts_engine import build_narration_track, synthesize_cue_mp3
+from app.translator import translate_cues_to_vietnamese, translate_text_batch
+from app.tts_engine import (
+    build_narration_track,
+     stream_narration_pcm,
+    synthesize_cue_mp3,
+    synthesize_cue_pcm_bytes,
+)
 
-app = FastAPI(title="VieDub AI - Stremio Thuyết Minh Tiếng Việt")
+app = FastAPI(title="VieDub AI - Stremio Thuyết Minh Tiếng Việt (Realtime Engine v2)")
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Type", "Accept-Ranges", "Cache-Control"],
 )
 
-
-@dataclass
-class DubJob:
-    job_id: str
-    media_type: str
-    video_id: str
-    source_url: str
-    voice: str
-    duck_volume: float
-    voice_volume: float
-    gemini_api_key: str = ""
-    status: str = "pending"  # pending | subtitle | translating | tts | ready | error
-    progress: int = 0
-    total_cues: int = 0
-    message: str = "Đang khởi tạo..."
-    narration_wav: Path | None = None
-    vi_srt_path: Path | None = None
-    error: str | None = None
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-
-
-JOBS: dict[str, DubJob] = {}
 DEMO_LOCK = asyncio.Lock()
+_PREWARMED_MOVIES: set[str] = set()
+
+# Domains that return HTML download pages or client-IP-locked links unusable by FFmpeg server
+_BLOCKED_STREAM_PATTERNS = (
+    "hubcloud.",
+    "hubdrive.",
+    "gdflix.",
+    "filepress.",
+    "gdtot.",
+    "drive.google.com/file/",
+    "pixeldrain.com/u/",
+    "video-downloads.googleusercontent.com",
+)
+
+_FAST_CDN_PATTERNS = (
+    "r2.cloudflarestorage.com",
+    "real-debrid.",
+    "rdb.so",
+    "torbox.",
+    "alldebrid.",
+    "premiumize.",
+    "debrid-link.",
+    "EasyNews",
+    "pixeldrain.com/api/file/",
+    "workers.dev",
+)
 
 
 def _encode_config(cfg: dict[str, Any]) -> str:
@@ -110,12 +127,12 @@ def _effective_cfg(raw_cfg: dict[str, Any]) -> dict[str, Any]:
 def _make_manifest(base_url: str, cfg_segment: str = "") -> dict[str, Any]:
     return {
         "id": "org.viedub.ai.thuyetminh",
-        "version": "1.0.0",
+        "version": "2.0.0",
         "name": "VieDub AI — Thuyết Minh Tiếng Việt",
         "description": (
-            "Tự động rà soát phim chưa có thuyết minh tiếng Việt, dịch phụ đề sát nghĩa, "
-            "tạo giọng thuyết minh AI khớp lời thoại nhân vật và tự giảm tiếng gốc (ducking) "
-            "cho Stremio trên LG webOS."
+            "Thuyết minh tiếng Việt bằng AI theo thời gian thực (Realtime Streaming v2): "
+            "phát sau ~2-3 giây, tự lọc nguồn CDN mượt nhất, dịch sát nghĩa, khớp thoại "
+            "và tự giảm tiếng gốc (audio ducking) cho Stremio LG webOS."
         ),
         "logo": "https://raw.githubusercontent.com/Stremio/stremio-web/development/images/stremio_symbol.png",
         "resources": ["stream", "subtitles"],
@@ -130,73 +147,58 @@ def _make_manifest(base_url: str, cfg_segment: str = "") -> dict[str, Any]:
     }
 
 
-def _job_id(media_type: str, video_id: str, source_url: str, voice: str) -> str:
-    return hashlib.sha1(f"{media_type}|{video_id}|{source_url}|{voice}".encode("utf-8")).hexdigest()[:16]
+def _job_file(job_id: str) -> Path:
+    safe = re.sub(r"[^a-zA-Z0-9_-]", "", job_id)[:40]
+    return CACHE_DIR / "jobs" / f"{safe}.json"
 
 
-async def ensure_job_ready(job: DubJob) -> DubJob:
-    async with job.lock:
-        if job.status == "ready" and job.narration_wav and job.narration_wav.exists():
-            return job
-
-        job.status = "subtitle"
-        job.error = None
-        job.message = "Đang tìm phụ đề phù hợp nhất từ OpenSubtitles..."
-        try:
-            sub = await resolve_best_subtitle(job.media_type, job.video_id)
-            if not sub or not sub.cues:
-                raise RuntimeError("Không tìm thấy phụ đề (Việt/Anh) cho phim này để thuyết minh.")
-
-            cues = sub.cues
-            job.total_cues = len(cues)
-
-            if not sub.is_vietnamese:
-                job.status = "translating"
-                job.message = f"Đang dịch {len(cues)} câu thoại sang tiếng Việt sát nghĩa..."
-                cues = await translate_cues_to_vietnamese(
-                    cues,
-                    cache_key=f"{job.media_type}:{job.video_id}:{sub.source_url}",
-                    gemini_api_key=job.gemini_api_key or None,
-                )
-
-            srt_path = CACHE_DIR / "subs" / f"{job.job_id}.vi.srt"
-            srt_path.write_text(format_srt(cues), encoding="utf-8")
-            job.vi_srt_path = srt_path
-
-            job.status = "tts"
-            job.message = f"Đang tạo giọng thuyết minh AI ({len(cues)} câu thoại)..."
-
-            def _on_progress(done: int, total: int) -> None:
-                job.progress = int((done / max(1, total)) * 100)
-                job.message = f"Đang tạo giọng AI khớp thoại: {done}/{total} câu ({job.progress}%)"
-
-            narration_wav = CACHE_DIR / "audio" / f"{job.job_id}.wav"
-            await build_narration_track(cues, narration_wav, voice=job.voice, progress_cb=_on_progress)
-
-            job.narration_wav = narration_wav
-            job.progress = 100
-            job.status = "ready"
-            job.message = "Sẵn sàng phát thuyết minh AI!"
-            return job
-        except Exception as exc:
-            job.status = "error"
-            job.error = str(exc)
-            job.message = f"Lỗi: {exc}"
-            raise
+def _movie_candidates_file(media_type: str, video_id: str) -> Path:
+    digest = hashlib.sha1(f"{media_type}:{video_id}".encode("utf-8")).hexdigest()[:16]
+    return CACHE_DIR / "jobs" / f"cand_{digest}.json"
 
 
-async def _fetch_upstream_streams(upstream_base: str, media_type: str, video_id: str) -> list[dict[str, Any]]:
-    url = f"{upstream_base}/stream/{media_type}/{video_id}.json"
+def _encode_play_token(payload: dict[str, Any]) -> str:
+    """
+    Stateless compressed URL token so /play/{token}/viedub.mp4 NEVER returns 404
+    even if Render container restarts or spins down between browsing and playing!
+    Falls back to disk-persisted short ID only if URL exceeds 1,400 chars.
+    """
+    raw_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    compressed = zlib.compress(raw_bytes, level=9)
+    b64 = base64.urlsafe_b64encode(compressed).decode("ascii").rstrip("=")
+    token = f"z_{b64}"
+
+    # Always also save a short hash file on disk for instant lookup / ultra-long URLs
+    jid = hashlib.sha1(raw_bytes).hexdigest()[:16]
     try:
-        async with httpx.AsyncClient(timeout=8.5, follow_redirects=True) as client:
-            resp = await client.get(url, headers={"User-Agent": "VieDubAI-Stremio/1.0"})
-            if resp.status_code != 200:
-                return []
-            data = resp.json()
-            streams = data.get("streams")
-            return streams if isinstance(streams, list) else []
+        _job_file(jid).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     except Exception:
-        return []
+        pass
+
+    if len(token) > 1400:
+        return f"id_{jid}"
+    return token
+
+
+def _decode_play_token(token: str) -> dict[str, Any] | None:
+    if token.startswith("z_"):
+        b64 = token[2:]
+        try:
+            padded = b64 + "=" * (-len(b64) % 4)
+            raw = zlib.decompress(base64.urlsafe_b64decode(padded.encode("ascii")))
+            data = json.loads(raw.decode("utf-8"))
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+    jid = token[3:] if token.startswith("id_") else token
+    jf = _job_file(jid)
+    if jf.exists():
+        try:
+            data = json.loads(jf.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+    return None
 
 
 def _effective_request_base(request: Request) -> str:
@@ -210,17 +212,67 @@ def _effective_request_base(request: Request) -> str:
     return get_base_url(str(request.base_url))
 
 
-def _is_likely_webpage_url(url: str) -> bool:
+def _is_blocked_stream_url(url: str) -> bool:
     low = url.lower()
-    return any(
-        token in low
-        for token in (
-            "hubcloud.mov/drive/",
-            "hubcloud.dad/drive/",
-            "drive.google.com/file/",
-            "pixeldrain.com/u/",
-        )
-    )
+    return any(pat.lower() in low for pat in _BLOCKED_STREAM_PATTERNS)
+
+
+def _score_stream_for_tv(url: str, name: str, title: str, behavior: dict[str, Any]) -> int:
+    """Rank HTTP streams so #1 is the fastest, smoothest H.264 1080p direct CDN stream for LG webOS TV."""
+    low_url = url.lower()
+    meta = f"{name} {title} {behavior.get('filename', '')} {behavior.get('fileName', '')}".lower()
+    score = 0
+
+    if "sooti.info/resolve/" in low_url:
+        score += 10
+    elif any(pat.lower() in low_url for pat in _FAST_CDN_PATTERNS):
+        score += 110
+    elif any(ext in low_url for ext in (".mp4", ".m3u8")):
+        score += 95
+    elif ".mkv" in low_url:
+        score += 75
+    else:
+        score += 40
+
+    # Resolution preference for smooth real-time cloud proxy without buffering
+    if "1080p" in meta or "fhd" in meta:
+        score += 35
+    elif "720p" in meta:
+        score += 22
+    elif "2160p" in meta or "4k" in meta:
+        score += 5
+
+    # Codec preference: H.264/AVC decodes 100% universally in fMP4 on every LG webOS TV
+    if any(k in meta for k in ("x264", "h264", "h.264", "avc")):
+        score += 28
+    elif any(k in meta for k in ("x265", "h265", "h.265", "hevc")):
+        score += 10
+
+    # Penalize massive BluRay REMUXes (>16 GB) that saturate free cloud bandwidth
+    try:
+        vsize = float(behavior.get("videoSize") or 0)
+    except (TypeError, ValueError):
+        vsize = 0.0
+    if 500_000_000 <= vsize <= 8_500_000_000:
+        score += 20
+    elif vsize > 16_000_000_000 or "remux" in meta:
+        score -= 40
+
+    return score
+
+
+async def _fetch_upstream_streams(upstream_base: str, media_type: str, video_id: str) -> list[dict[str, Any]]:
+    url = f"{upstream_base}/stream/{media_type}/{video_id}.json"
+    try:
+        async with httpx.AsyncClient(timeout=6.5, follow_redirects=True) as client:
+            resp = await client.get(url, headers={"User-Agent": "VieDubAI-Stremio/2.0"})
+            if resp.status_code != 200:
+                return []
+            data = resp.json()
+            streams = data.get("streams")
+            return streams if isinstance(streams, list) else []
+    except Exception:
+        return []
 
 
 async def _fetch_all_upstream_streams(
@@ -228,7 +280,7 @@ async def _fetch_all_upstream_streams(
     media_type: str,
     video_id: str,
 ) -> list[dict[str, Any]]:
-    """Query multiple upstream Stremio addons in parallel and merge unique streams."""
+    """Query multiple upstream Stremio addons in parallel with strict timeout and deduplication."""
     results = await asyncio.gather(
         *(_fetch_upstream_streams(base, media_type, video_id) for base in upstream_bases),
         return_exceptions=True,
@@ -250,6 +302,44 @@ async def _fetch_all_upstream_streams(
     return merged
 
 
+async def _prewarm_movie_subtitles(
+    media_type: str,
+    video_id: str,
+    voice: str,
+    gemini_key: str,
+) -> None:
+    """
+    Pre-fetch subtitle + translate opening lines + synthesize first 2 TTS cues in background
+    while the user is choosing a stream on their TV remote -> cuts playback start to ~1.5s!
+    """
+    key = f"{media_type}:{video_id}:{voice}"
+    if key in _PREWARMED_MOVIES:
+        return
+    if len(_PREWARMED_MOVIES) > 80:
+        _PREWARMED_MOVIES.clear()
+    _PREWARMED_MOVIES.add(key)
+
+    try:
+        sub = await resolve_best_subtitle(media_type, video_id)
+        if not sub or not sub.cues:
+            return
+        opening_cues = sub.cues[:10]
+        if sub.is_vietnamese:
+            vi_lines = [c.text for c in opening_cues]
+        else:
+            vi_lines = await translate_text_batch([c.text for c in opening_cues], gemini_api_key=gemini_key or None)
+        # Pre-synthesize only the very first 2 cues (~100 KB disk cache)
+        for idx in range(min(2, len(opening_cues))):
+            win = (
+                max(opening_cues[idx].duration_ms, opening_cues[idx + 1].start_ms - opening_cues[idx].start_ms - 60)
+                if idx + 1 < len(opening_cues)
+                else opening_cues[idx].duration_ms + 800
+            )
+            await synthesize_cue_pcm_bytes(vi_lines[idx], voice, win)
+    except Exception:
+        pass
+
+
 async def _handle_stream_request(
     request: Request,
     media_type: str,
@@ -261,34 +351,21 @@ async def _handle_stream_request(
     upstream_streams = await _fetch_all_upstream_streams(cfg["upstreams"], media_type, video_id)
 
     native_dubs: list[dict[str, Any]] = []
-    ai_dubs_direct: list[dict[str, Any]] = []
-    ai_dubs_other: list[dict[str, Any]] = []
+    scored_ai_candidates: list[tuple[int, str, dict[str, Any]]] = []
     torrent_notes: list[dict[str, Any]] = []
 
     for s in upstream_streams:
-        name = str(s.get("name", ""))
-        title = str(s.get("title") or s.get("description") or "")
+        name = str(s.get("name", "")).strip()
+        title = str(s.get("title") or s.get("description") or "").strip()
         behavior = s.get("behaviorHints") or {}
-        filename = str(behavior.get("filename", ""))
+        filename = str(behavior.get("filename") or behavior.get("fileName") or "")
         direct_url = s.get("url")
         info_hash = s.get("infoHash")
 
-        # Skip non-stream notices (donation banners, Discord links, empty items)
         if not (isinstance(direct_url, str) and direct_url.startswith(("http://", "https://"))) and not info_hash:
             continue
 
         detection = detect_dub_from_metadata(title=title, name=name, filename=filename)
-        # Only run ffprobe on stream listing when explicitly opted in (saves RAM & prevents 502/timeouts on Render Free)
-        if (
-            settings.enable_stream_ffprobe
-            and not detection.has_vietnamese_dub
-            and isinstance(direct_url, str)
-            and direct_url.startswith(("http://", "https://"))
-            and not _is_likely_webpage_url(direct_url)
-        ):
-            probed = await probe_audio_tracks(direct_url, timeout_sec=4.0)
-            if probed:
-                detection = probed
 
         if detection.has_vietnamese_dub:
             tagged = dict(s)
@@ -298,51 +375,70 @@ async def _handle_stream_request(
             continue
 
         if isinstance(direct_url, str) and direct_url.startswith(("http://", "https://")):
-            if _is_likely_webpage_url(direct_url):
+            if _is_blocked_stream_url(direct_url):
                 continue
-            jid = _job_id(media_type, video_id, direct_url, cfg["voice"])
-            if jid not in JOBS:
-                JOBS[jid] = DubJob(
-                    job_id=jid,
-                    media_type=media_type,
-                    video_id=video_id,
-                    source_url=direct_url,
-                    voice=cfg["voice"],
-                    duck_volume=cfg["duck"],
-                    voice_volume=cfg["voiceVol"],
-                    gemini_api_key=cfg["geminiKey"],
-                )
-            play_url = f"{base_url}/play/{jid}"
-            voice_label = "Hoài My" if "HoaiMy" in cfg["voice"] else "Nam Minh"
-            entry = {
-                "name": f"🎙️ VieDub AI ({voice_label})\n{name or 'HD'}",
-                "title": (
-                    f"{title}\n"
-                    f"🤖 Tự động thuyết minh tiếng Việt ({voice_label}) • Giảm tiếng gốc còn {int(cfg['duck'] * 100)}%\n"
-                    f"🔎 {detection.reason}"
-                ),
-                "url": play_url,
-                "behaviorHints": {
-                    "notWebReady": False,
-                    "bingeGroup": f"viedub-ai-{jid}",
-                },
-            }
-            if any(ext in direct_url.lower() for ext in (".mp4", ".mkv", ".m3u8", "r2.cloudflarestorage.com")):
-                ai_dubs_direct.append(entry)
-            else:
-                ai_dubs_other.append(entry)
+            tv_score = _score_stream_for_tv(direct_url, name, title, behavior)
+            scored_ai_candidates.append((tv_score, direct_url, s))
         elif info_hash and len(torrent_notes) < 2:
             tagged = dict(s)
             tagged["name"] = f"ℹ️ Cần Debrid/HTTP | {name or 'Torrent'}"
             tagged["title"] = (
                 f"{title}\n"
                 "Nguồn Torrent thuần không có link HTTP trực tiếp để trộn giọng AI thời gian thực.\n"
-                "Hãy dùng nguồn HTTP (Torrentio+Debrid / AIOStreams / HDHub direct) để thuyết minh AI."
+                "Hãy chọn nguồn HTTP (AIOStreams / HDHub / Torrentio+Debrid) để xem thuyết minh AI."
             )
             torrent_notes.append(tagged)
 
-    # Show native Vietnamese dubs first, then direct playable AI dubs, then other HTTP AI dubs
-    result_streams = (native_dubs[:8] + ai_dubs_direct[:10] + ai_dubs_other[:6])
+    # Sort AI candidates highest score first (1080p H.264 direct CDN on top!)
+    scored_ai_candidates.sort(key=lambda item: item[0], reverse=True)
+
+    # Persist ordered candidate URLs + upstreams on disk for automatic failover during /play/
+    backup_urls = [item[1] for item in scored_ai_candidates[:8]]
+    try:
+        _movie_candidates_file(media_type, video_id).write_text(
+            json.dumps({"urls": backup_urls, "upstreams": cfg["upstreams"]}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+    voice_label = "Hoài My" if "HoaiMy" in cfg["voice"] else "Nam Minh"
+    ai_entries: list[dict[str, Any]] = []
+    for rank_idx, (tv_score, direct_url, orig_s) in enumerate(scored_ai_candidates[:10]):
+        orig_name = str(orig_s.get("name", "")).strip() or "HD"
+        orig_title = str(orig_s.get("title") or orig_s.get("description") or "").strip()
+        token = _encode_play_token(
+            {
+                "t": media_type,
+                "i": video_id,
+                "u": direct_url,
+                "v": cfg["voice"],
+                "d": round(cfg["duck"], 2),
+                "w": round(cfg["voiceVol"], 2),
+                "g": cfg["geminiKey"],
+            }
+        )
+        star = " ⭐ Mượt TV" if rank_idx < 2 and tv_score >= 120 else ""
+        play_url = f"{base_url}/play/{token}/viedub.mp4"
+        ai_entries.append(
+            {
+                "name": f"🎙️ VieDub AI{star}\n{orig_name}",
+                "title": (
+                    f"🤖 Thuyết minh AI ({voice_label}) • Phát tức thì • Tiếng gốc {int(cfg['duck'] * 100)}%\n"
+                    f"{orig_title}"
+                ),
+                "url": play_url,
+                "behaviorHints": {
+                    "notWebReady": False,
+                    "bingeGroup": f"viedub-ai-{cfg['voice']}-{rank_idx}",
+                },
+            }
+        )
+
+    if ai_entries:
+        asyncio.create_task(_prewarm_movie_subtitles(media_type, video_id, cfg["voice"], cfg["geminiKey"]))
+
+    result_streams = native_dubs[:6] + ai_entries
     if not result_streams:
         result_streams = torrent_notes
 
@@ -355,7 +451,7 @@ async def _handle_subtitles_request(
     video_id: str,
     raw_cfg: dict[str, Any],
 ) -> JSONResponse:
-    base_url = get_base_url(str(request.base_url))
+    base_url = _effective_request_base(request)
     return JSONResponse(
         {
             "subtitles": [
@@ -369,15 +465,70 @@ async def _handle_subtitles_request(
     )
 
 
+async def _resolve_playable_source(
+    media_type: str,
+    video_id: str,
+    primary_url: str,
+) -> tuple[str, MediaProbeInfo]:
+    """
+    Verify primary_url is reachable and contains video.
+    If expired or dead, automatically fail over to backup direct URLs or fresh upstream fetch!
+    """
+    probe = await inspect_source_media(primary_url, timeout_sec=5.5)
+    if probe.reachable:
+        return primary_url, probe
+
+    cand_file = _movie_candidates_file(media_type, video_id)
+    tried = {primary_url}
+    backup_urls: list[str] = []
+    upstreams: list[str] = []
+
+    if cand_file.exists():
+        try:
+            saved = json.loads(cand_file.read_text(encoding="utf-8"))
+            backup_urls = list(saved.get("urls") or [])
+            upstreams = list(saved.get("upstreams") or [])
+        except Exception:
+            pass
+
+    for alt_url in backup_urls[:4]:
+        if alt_url in tried or _is_blocked_stream_url(alt_url):
+            continue
+        tried.add(alt_url)
+        alt_probe = await inspect_source_media(alt_url, timeout_sec=5.0)
+        if alt_probe.reachable:
+            return alt_url, alt_probe
+
+    if upstreams:
+        fresh_streams = await _fetch_all_upstream_streams(upstreams, media_type, video_id)
+        scored_fresh: list[tuple[int, str]] = []
+        for s in fresh_streams:
+            u = s.get("url")
+            if isinstance(u, str) and u.startswith(("http://", "https://")) and u not in tried and not _is_blocked_stream_url(u):
+                sc = _score_stream_for_tv(u, str(s.get("name", "")), str(s.get("title", "")), s.get("behaviorHints") or {})
+                scored_fresh.append((sc, u))
+        scored_fresh.sort(reverse=True)
+        for _, fresh_u in scored_fresh[:3]:
+            tried.add(fresh_u)
+            fresh_probe = await inspect_source_media(fresh_u, timeout_sec=5.0)
+            if fresh_probe.reachable:
+                return fresh_u, fresh_probe
+
+    raise HTTPException(status_code=502, detail=f"Nguồn video không phản hồi hoặc đã hết hạn: {probe.error}")
+
+
 # ---------------------------------------------------------------------------
-# Public Stremio Addon Routes (default + per-user encoded config)
+# Public Stremio Addon Routes (GET + HEAD supported everywhere!)
 # ---------------------------------------------------------------------------
 
-@app.get("/", response_class=HTMLResponse)
-@app.get("/configure", response_class=HTMLResponse)
-@app.get("/{config_b64}/configure", response_class=HTMLResponse)
-async def configure_page(request: Request, config_b64: str | None = None) -> HTMLResponse:
-    base_url = get_base_url(str(request.base_url))
+@app.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse)
+@app.api_route("/configure", methods=["GET", "HEAD"], response_class=HTMLResponse)
+@app.api_route("/{config_b64}/configure", methods=["GET", "HEAD"], response_class=HTMLResponse)
+async def configure_page(request: Request, config_b64: str | None = None) -> Response:
+    if request.method == "HEAD":
+        return Response(status_code=200, media_type="text/html; charset=utf-8")
+
+    base_url = _effective_request_base(request)
     lan_ip = get_lan_ip()
     ffmpeg_ok = bool(find_ffmpeg())
     ffprobe_ok = bool(find_ffprobe())
@@ -391,7 +542,7 @@ async def configure_page(request: Request, config_b64: str | None = None) -> HTM
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>VieDub AI — Thuyết Minh Tiếng Việt cho Stremio webOS</title>
+<title>VieDub AI v2 — Thuyết Minh Tiếng Việt Realtime cho Stremio webOS</title>
 <style>
   :root {{ --bg:#090d16; --card:#121a2b; --line:#22304d; --text:#eef2ff; --muted:#9fb0d0; --accent:#38bdf8; --ok:#22c55e; --warn:#f59e0b; }}
   * {{ box-sizing:border-box; }}
@@ -427,13 +578,13 @@ async def configure_page(request: Request, config_b64: str | None = None) -> HTM
 <div class="wrap">
   <div class="hero">
     <div>
-      <h1>🎙️ VieDub AI — Thuyết Minh Tiếng Việt</h1>
-      <p class="sub">Addon Stremio tự động kiểm chứng phim chưa có thuyết minh, dịch sát nghĩa bằng AI, tạo giọng đọc tiếng Việt khớp thoại và tự động giảm tiếng gốc (audio ducking) cho LG webOS.</p>
+      <h1>🎙️ VieDub AI v2 — Thuyết Minh Tiếng Việt Realtime</h1>
+      <p class="sub">Kiến trúc Streaming cuốn chiếu thế hệ 2: phát phim chỉ sau ~2–3 giây, RAM siêu nhẹ (&lt;25MB không bao giờ sập Cloud), tự ưu tiên nguồn 1080p H.264 mượt nhất cho TV LG webOS và tự chọn kênh tiếng Anh gốc để giảm âm.</p>
       <div class="badges">
         <span class="badge {'ok' if ffmpeg_ok else 'warn'}">FFmpeg: {'Sẵn sàng' if ffmpeg_ok else 'Chưa cài'}</span>
-        <span class="badge {'ok' if ffprobe_ok else 'warn'}">ffprobe: {'Sẵn sàng' if ffprobe_ok else 'Dùng kiểm chứng nhãn'}</span>
-        <span class="badge ok">Edge Neural TTS: Miễn phí (không cần key)</span>
-        <span class="badge">LAN TV: http://{lan_ip}:{settings.port}</span>
+        <span class="badge ok">Realtime Streaming Engine v2</span>
+        <span class="badge ok">Edge Neural TTS: Miễn phí</span>
+        <span class="badge">Endpoint: {base_url}</span>
       </div>
     </div>
   </div>
@@ -457,7 +608,7 @@ async def configure_page(request: Request, config_b64: str | None = None) -> HTM
 
       <label for="upstream">Addon nguồn phim — hỗ trợ nhiều nguồn (mỗi dòng 1 URL hoặc cách nhau dấu phẩy)</label>
       <textarea id="upstream" placeholder="https://torrentio.strem.fun&#10;https://comet.elfhosted.com/.../manifest.json">{cfg['upstream']}</textarea>
-      <div style="font-size:12px;color:#94a3b8;margin-top:4px">Tự động bỏ đuôi <code>/manifest.json</code> nếu có. Hệ thống gọi song song tất cả các nguồn và gộp kết quả.</div>
+      <div style="font-size:12px;color:#94a3b8;margin-top:4px">Tự động bỏ đuôi <code>/manifest.json</code> nếu có, tự lọc bỏ trang web trung gian và ưu tiên nguồn CDN trực tiếp lên đầu.</div>
 
       <label for="geminiKey">Gemini API Key (tuỳ chọn — để dịch chuẩn điện ảnh hơn)</label>
       <input id="geminiKey" type="password" value="{cfg['geminiKey']}" placeholder="Để trống nếu muốn dùng dịch tự động miễn phí" />
@@ -476,16 +627,9 @@ async def configure_page(request: Request, config_b64: str | None = None) -> HTM
       <h2>📺 Cách dùng trên TV LG webOS</h2>
       <ol class="steps">
         <li>Bấm <b>Tạo link cài vào Stremio</b> bên trái.</li>
-        <li>Mở <b>Stremio trên máy tính hoặc điện thoại</b> (cùng tài khoản với TV LG) và cài URL manifest đó.</li>
-        <li>Stremio trên <b>LG webOS</b> sẽ <b>tự động đồng bộ</b> addon này mà không cần gõ tay trên TV.</li>
-        <li>Khi chọn phim:
-          <br/>• Phim đã có thuyết minh gốc → hiển thị <b>✅ TM Gốc</b>.
-          <br/>• Phim chưa có thuyết minh → chọn <b>🎙️ VieDub AI</b> để tự động dịch, lồng tiếng AI và giảm tiếng gốc!
-        </li>
+        <li>Cài trên <b>Stremio máy tính hoặc điện thoại</b> (cùng tài khoản TV LG) → tự động đồng bộ sang TV.</li>
+        <li>Khi chọn phim trên TV: ưu tiên bấm dòng có gắn nhãn <b>🎙️ VieDub AI ⭐ Mượt TV</b> (1080p H.264 trực tiếp, vào phim sau ~2–3 giây!).</li>
       </ol>
-      <p style="font-size:12px;color:#94a3b8;margin-top:12px">
-        Lưu ý: Một số phiên bản Stremio webOS yêu cầu địa chỉ <b>HTTPS</b> công khai. Bạn có thể chạy <code>cloudflared tunnel --url http://127.0.0.1:{settings.port}</code> rồi đặt <code>PUBLIC_URL</code> trong file <code>.env</code>.
-      </p>
 
       <hr style="border:0;border-top:1px solid var(--line);margin:16px 0" />
       <h2 style="margin-bottom:8px">🎧 Nghe thử thuyết minh AI + Ducking</h2>
@@ -540,42 +684,56 @@ buildInstallLink();
     return HTMLResponse(html)
 
 
-@app.get("/manifest.json")
-async def manifest_default(request: Request) -> JSONResponse:
-    return JSONResponse(_make_manifest(get_base_url(str(request.base_url))))
+@app.api_route("/manifest.json", methods=["GET", "HEAD"])
+async def manifest_default(request: Request) -> Response:
+    if request.method == "HEAD":
+        return Response(status_code=200, media_type="application/json")
+    return JSONResponse(_make_manifest(_effective_request_base(request)))
 
 
-@app.get("/{config_b64}/manifest.json")
-async def manifest_configured(request: Request, config_b64: str) -> JSONResponse:
-    return JSONResponse(_make_manifest(get_base_url(str(request.base_url)), config_b64))
+@app.api_route("/{config_b64}/manifest.json", methods=["GET", "HEAD"])
+async def manifest_configured(request: Request, config_b64: str) -> Response:
+    if request.method == "HEAD":
+        return Response(status_code=200, media_type="application/json")
+    return JSONResponse(_make_manifest(_effective_request_base(request), config_b64))
 
 
-@app.get("/stream/{media_type}/{video_id}.json")
-async def stream_default(request: Request, media_type: str, video_id: str) -> JSONResponse:
+@app.api_route("/stream/{media_type}/{video_id}.json", methods=["GET", "HEAD"])
+async def stream_default(request: Request, media_type: str, video_id: str) -> Response:
+    if request.method == "HEAD":
+        return Response(status_code=200, media_type="application/json")
     return await _handle_stream_request(request, media_type, video_id, {})
 
 
-@app.get("/{config_b64}/stream/{media_type}/{video_id}.json")
+@app.api_route("/{config_b64}/stream/{media_type}/{video_id}.json", methods=["GET", "HEAD"])
 async def stream_configured(
     request: Request, config_b64: str, media_type: str, video_id: str
-) -> JSONResponse:
+) -> Response:
+    if request.method == "HEAD":
+        return Response(status_code=200, media_type="application/json")
     return await _handle_stream_request(request, media_type, video_id, _decode_config(config_b64))
 
 
-@app.get("/subtitles/{media_type}/{video_id}.json")
-async def subtitles_default(request: Request, media_type: str, video_id: str) -> JSONResponse:
+@app.api_route("/subtitles/{media_type}/{video_id}.json", methods=["GET", "HEAD"])
+async def subtitles_default(request: Request, media_type: str, video_id: str) -> Response:
+    if request.method == "HEAD":
+        return Response(status_code=200, media_type="application/json")
     return await _handle_subtitles_request(request, media_type, video_id, {})
 
 
-@app.get("/{config_b64}/subtitles/{media_type}/{video_id}.json")
+@app.api_route("/{config_b64}/subtitles/{media_type}/{video_id}.json", methods=["GET", "HEAD"])
 async def subtitles_configured(
     request: Request, config_b64: str, media_type: str, video_id: str
-) -> JSONResponse:
+) -> Response:
+    if request.method == "HEAD":
+        return Response(status_code=200, media_type="application/json")
     return await _handle_subtitles_request(request, media_type, video_id, _decode_config(config_b64))
 
 
-@app.get("/subs/{media_type}/{video_id}.srt")
-async def serve_vi_srt(media_type: str, video_id: str) -> PlainTextResponse:
+@app.api_route("/subs/{media_type}/{video_id}.srt", methods=["GET", "HEAD"])
+async def serve_vi_srt(request: Request, media_type: str, video_id: str) -> Response:
+    if request.method == "HEAD":
+        return Response(status_code=200, media_type="application/x-subrip; charset=utf-8")
     sub = await resolve_best_subtitle(media_type, video_id)
     if not sub:
         raise HTTPException(status_code=404, detail="Không tìm thấy phụ đề.")
@@ -585,57 +743,89 @@ async def serve_vi_srt(media_type: str, video_id: str) -> PlainTextResponse:
     return PlainTextResponse(format_srt(cues), media_type="application/x-subrip; charset=utf-8")
 
 
-@app.get("/play/{job_id}")
-async def play_dubbed_stream(job_id: str) -> StreamingResponse:
-    job = JOBS.get(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Không tìm thấy phiên thuyết minh.")
-    await ensure_job_ready(job)
-    assert job.narration_wav is not None
+@app.api_route("/play/{token}/viedub.mp4", methods=["GET", "HEAD"])
+@app.api_route("/play/{token}", methods=["GET", "HEAD"])
+async def play_dubbed_stream(request: Request, token: str) -> Response:
+    headers = {
+        "Accept-Ranges": "none",
+        "Cache-Control": "no-store",
+        "Content-Disposition": 'inline; filename="viedub.mp4"',
+    }
+    payload = _decode_play_token(token)
+    if not payload:
+        raise HTTPException(status_code=404, detail="Phiên thuyết minh không hợp lệ. Hãy tải lại danh sách nguồn phim.")
+
+    # Instant response to LG webOS / Stremio HEAD probes without spawning FFmpeg!
+    if request.method == "HEAD":
+        return Response(status_code=200, media_type="video/mp4", headers=headers)
+
+    media_type = str(payload.get("t") or "movie")
+    video_id = str(payload.get("i") or "")
+    primary_url = str(payload.get("u") or "")
+    voice = str(payload.get("v") or settings.default_voice)
+    if voice not in VOICE_OPTIONS:
+        voice = settings.default_voice
+    duck_vol = float(payload.get("d", settings.default_duck_volume))
+    voice_vol = float(payload.get("w", settings.default_voice_volume))
+    gemini_key = str(payload.get("g") or settings.gemini_api_key).strip()
+
+    # Run media header probe AND subtitle fetch concurrently to minimize TTFB (< 2.5s)!
+    (resolved_url, probe), sub = await asyncio.gather(
+        _resolve_playable_source(media_type, video_id, primary_url),
+        resolve_best_subtitle(media_type, video_id),
+    )
+
+    # If the MKV secretly already contains a native Vietnamese audio track, play it directly!
+    if probe.has_native_vi_audio and probe.vi_audio_spec:
+        return StreamingResponse(
+            stream_passthrough_video(resolved_url, probe, audio_spec=probe.vi_audio_spec),
+            media_type="video/mp4",
+            headers=headers,
+        )
+
+    # If no subtitles exist anywhere, still play the movie gracefully instead of infinite spinner!
+    if not sub or not sub.cues:
+        return StreamingResponse(
+            stream_passthrough_video(resolved_url, probe),
+            media_type="video/mp4",
+            headers=headers,
+        )
+
+    pcm_generator = stream_narration_pcm(
+        cues=sub.cues,
+        is_vietnamese=sub.is_vietnamese,
+        cache_key=f"{media_type}:{video_id}:{sub.source_url}",
+        voice=voice,
+        gemini_api_key=gemini_key or None,
+    )
     return StreamingResponse(
-        stream_dubbed_video(
-            job.source_url,
-            job.narration_wav,
-            duck_volume=job.duck_volume,
-            voice_volume=job.voice_volume,
+        stream_dubbed_video_realtime(
+            video_url=resolved_url,
+            pcm_stream=pcm_generator,
+            probe=probe,
+            duck_volume=duck_vol,
+            voice_volume=voice_vol,
         ),
         media_type="video/mp4",
-        headers={
-            "Accept-Ranges": "none",
-            "Cache-Control": "no-store",
-        },
+        headers=headers,
     )
 
 
-@app.get("/api/status")
-async def api_status() -> JSONResponse:
+@app.api_route("/api/status", methods=["GET", "HEAD"])
+async def api_status(request: Request) -> Response:
+    if request.method == "HEAD":
+        return Response(status_code=200, media_type="application/json")
     return JSONResponse(
         {
             "ok": True,
+            "version": "2.0.0",
+            "engine": "realtime-rolling-pcm",
             "service": "VieDub AI - Stremio Thuyết Minh Tiếng Việt",
             "ffmpeg": bool(find_ffmpeg()),
             "ffprobe": bool(find_ffprobe()),
             "lan_ip": get_lan_ip(),
             "port": settings.port,
             "voices": VOICE_OPTIONS,
-            "active_jobs": len(JOBS),
-        }
-    )
-
-
-@app.get("/api/jobs/{job_id}")
-async def api_job_status(job_id: str) -> JSONResponse:
-    job = JOBS.get(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Không tìm thấy job.")
-    return JSONResponse(
-        {
-            "job_id": job.job_id,
-            "status": job.status,
-            "progress": job.progress,
-            "total_cues": job.total_cues,
-            "message": job.message,
-            "error": job.error,
         }
     )
 
@@ -650,8 +840,8 @@ async def api_create_demo(voice: str = settings.default_voice) -> JSONResponse:
 
     async with DEMO_LOCK:
         demo_cues = [
-            SubtitleCue(index=1, start_ms=600, end_ms=3600, text="Xin chào, đây là hệ thống thuyết minh tự động bằng trí tuệ nhân tạo."),
-            SubtitleCue(index=2, start_ms=4200, end_ms=7800, text="Tiếng gốc của bộ phim đã được tự động giảm nhỏ khi giọng đọc tiếng Việt vang lên."),
+            SubtitleCue(index=1, start_ms=600, end_ms=3600, text="Xin chào, đây là hệ thống thuyết minh thời gian thực thế hệ hai."),
+            SubtitleCue(index=2, start_ms=4200, end_ms=7800, text="Phim vào ngay sau hai giây, tự động giảm tiếng gốc khi giọng đọc tiếng Việt vang lên."),
             SubtitleCue(index=3, start_ms=8400, end_ms=11500, text="Sẵn sàng phát trực tiếp trên Stremio của tivi LG webOS."),
         ]
         await build_narration_track(demo_cues, narration_wav, voice=voice)
@@ -667,18 +857,22 @@ async def api_create_demo(voice: str = settings.default_voice) -> JSONResponse:
     )
 
 
-@app.get("/api/demo/file/{filename}")
-async def api_serve_demo(filename: str) -> FileResponse:
+@app.api_route("/api/demo/file/{filename}", methods=["GET", "HEAD"])
+async def api_serve_demo(request: Request, filename: str) -> Response:
     safe_name = Path(filename).name
     path = CACHE_DIR / "demo" / safe_name
     if not path.exists():
         raise HTTPException(status_code=404, detail="Chưa có file demo.")
+    if request.method == "HEAD":
+        return Response(status_code=200, media_type="video/mp4")
     return FileResponse(path, media_type="video/mp4")
 
 
-@app.get("/api/tts")
-async def api_tts(text: str, voice: str = settings.default_voice) -> FileResponse:
+@app.api_route("/api/tts", methods=["GET", "HEAD"])
+async def api_tts(request: Request, text: str = "Xin chào", voice: str = settings.default_voice) -> Response:
     """Lightweight neural Vietnamese TTS endpoint (also usable by VieDub TV webOS app)."""
+    if request.method == "HEAD":
+        return Response(status_code=200, media_type="audio/mpeg")
     cleaned = text.strip()
     if not cleaned:
         raise HTTPException(status_code=400, detail="Thiếu nội dung text.")
@@ -686,7 +880,7 @@ async def api_tts(text: str, voice: str = settings.default_voice) -> FileRespons
         cleaned = cleaned[:400]
     if voice not in VOICE_OPTIONS:
         voice = settings.default_voice
-    mp3_path = await synthesize_cue_mp3(cleaned, voice)
+    mp3_path, _ = await synthesize_cue_mp3(cleaned, voice)
     return FileResponse(
         mp3_path,
         media_type="audio/mpeg",

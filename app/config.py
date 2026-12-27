@@ -11,11 +11,8 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT_DIR / ".env")
 
 CACHE_DIR = ROOT_DIR / "cache"
-CACHE_DIR.mkdir(parents=True, exist_ok=True)
-(CACHE_DIR / "subs").mkdir(parents=True, exist_ok=True)
-(CACHE_DIR / "tts").mkdir(parents=True, exist_ok=True)
-(CACHE_DIR / "audio").mkdir(parents=True, exist_ok=True)
-(CACHE_DIR / "demo").mkdir(parents=True, exist_ok=True)
+for _sub in ("subs", "tts", "audio", "demo", "jobs"):
+    (CACHE_DIR / _sub).mkdir(parents=True, exist_ok=True)
 
 
 class Settings(BaseModel):
@@ -35,8 +32,8 @@ class Settings(BaseModel):
     default_voice_volume: float = float(os.getenv("DEFAULT_VOICE_VOLUME", "1.35"))
     gemini_api_key: str = os.getenv("GEMINI_API_KEY", "")
     gemini_model: str = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
-    max_tts_concurrency: int = int(os.getenv("MAX_TTS_CONCURRENCY", "6"))
-    max_cue_speed: float = float(os.getenv("MAX_CUE_SPEED", "1.35"))
+    max_tts_concurrency: int = int(os.getenv("MAX_TTS_CONCURRENCY", "3"))
+    max_cue_speed: float = float(os.getenv("MAX_CUE_SPEED", "1.38"))
     enable_stream_ffprobe: bool = os.getenv("ENABLE_STREAM_FFPROBE", "0") == "1"
 
 
