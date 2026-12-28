@@ -12,6 +12,7 @@ from app.tts_engine import SAMPLE_RATE
 
 _VIDEO_STREAM_RE = re.compile(r"Stream #(0:\d+)(?:\([^)]*\))?: Video: ([a-zA-Z0-9_]+)")
 _AUDIO_STREAM_RE = re.compile(r"Stream #(0:\d+)(?:\(([^)]*)\))?: Audio: ([a-zA-Z0-9_]+)")
+_DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
 
 _ORIGINAL_LANG_PRIORITY = {
     "eng": 100,
@@ -52,6 +53,7 @@ class MediaProbeInfo:
     has_native_vi_audio: bool = False
     vi_audio_spec: str | None = None
     audio_langs: list[str] = field(default_factory=list)
+    duration_sec: float = 0.0
     error: str = ""
     probed_at: float = 0.0
 
@@ -66,11 +68,17 @@ async def _run_probe(video_url: str, timeout_sec: float = 8.0, seekable_zero: bo
         return MediaProbeInfo(reachable=False, error="Missing FFmpeg")
 
     seek_args = ["-seekable", "0"] if seekable_zero else []
+    ua_args = (
+        ["-user_agent", "Mozilla/5.0 (SmartTV; Linux; webOS) VieDubAI/5.0"]
+        if video_url.startswith(("http://", "https://")) and "127.0.0.1" not in video_url
+        else []
+    )
     cmd = [
         ffmpeg,
         "-nostdin",
         "-hide_banner",
         *seek_args,
+        *ua_args,
         "-analyzeduration",
         "1200000",
         "-probesize",
@@ -109,6 +117,9 @@ async def _run_probe(video_url: str, timeout_sec: float = 8.0, seekable_zero: bo
         return MediaProbeInfo(reachable=False, error=stderr_text.strip().splitlines()[-1][:160])
 
     info = MediaProbeInfo(reachable=True, probed_at=time.monotonic())
+    dur_m = _DURATION_RE.search(stderr_text)
+    if dur_m:
+        info.duration_sec = int(dur_m.group(1)) * 3600 + int(dur_m.group(2)) * 60 + float(dur_m.group(3))
     found_video = False
     audio_candidates: list[tuple[int, str, str]] = []
 
@@ -190,7 +201,7 @@ def build_ducking_filter(
     return (
         f"[1:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
         f"volume={voice_vol:.2f},asplit=2[vo_sc][vo_mix];"
-        f"[{audio_spec}]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[orig_st];"
+        f"[{audio_spec}]aformat=sample_fmts=fltp:channel_layouts=stereo,aresample=48000[orig_st];"
         f"[orig_st][vo_sc]sidechaincompress="
         f"threshold=0.012:ratio={ratio}:attack=15:release=240:makeup=1[orig_ducked];"
         f"[orig_ducked][vo_mix]amix=inputs=2:duration=first:dropout_transition=1:normalize=0[aout]"
@@ -257,8 +268,10 @@ async def stream_dubbed_video_realtime(
         *video_tag_args,
         "-c:a",
         "aac",
+        "-aac_coder",
+        "fast",
         "-b:a",
-        "160k",
+        "128k",
         "-ac",
         "2",
         "-movflags",
@@ -331,7 +344,7 @@ async def stream_passthrough_video(
     chosen_audio = audio_spec or probe.vi_audio_spec or probe.audio_stream_spec
     map_args = ["-map", probe.video_stream_spec]
     if probe.has_audio:
-        map_args.extend(["-map", chosen_audio, "-c:a", "aac", "-b:a", "160k", "-ac", "2"])
+        map_args.extend(["-map", chosen_audio, "-c:a", "aac", "-aac_coder", "fast", "-b:a", "128k", "-ac", "2"])
 
     cmd = [
         ffmpeg,

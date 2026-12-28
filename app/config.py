@@ -36,6 +36,10 @@ class Settings(BaseModel):
     max_tts_concurrency: int = int(os.getenv("MAX_TTS_CONCURRENCY", "2"))
     max_cue_speed: float = float(os.getenv("MAX_CUE_SPEED", "1.55"))
     enable_stream_ffprobe: bool = os.getenv("ENABLE_STREAM_FFPROBE", "0") == "1"
+    is_render: bool = bool(os.getenv("RENDER"))
+    use_range_accel: bool = os.getenv("USE_RANGE_ACCEL", "0" if os.getenv("RENDER") else "1") == "1"
+    max_hls_sessions: int = int(os.getenv("MAX_HLS_SESSIONS", "1" if os.getenv("RENDER") else "3"))
+    hls_segment_seconds: int = int(os.getenv("HLS_SEGMENT_SECONDS", "6"))
 
 
 settings = Settings()

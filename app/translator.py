@@ -203,13 +203,21 @@ async def translate_cues_to_vietnamese(
 
     key = (gemini_api_key or settings.gemini_api_key or "").strip()
     texts = [c.text for c in cues]
-    translated_all: list[str] = []
 
     batch_size = 35 if key else 20
-    for i in range(0, len(texts), batch_size):
-        chunk = texts[i : i + batch_size]
-        ctx = texts[max(0, i - 4) : i]
-        translated_all.extend(await translate_text_batch(chunk, gemini_api_key=key, context_before=ctx))
+    slices = list(range(0, len(texts), batch_size))
+    sem = asyncio.Semaphore(4)
+
+    async def _run_batch(start_idx: int) -> list[str]:
+        chunk = texts[start_idx : start_idx + batch_size]
+        ctx = texts[max(0, start_idx - 4) : start_idx]
+        async with sem:
+            return await translate_text_batch(chunk, gemini_api_key=key, context_before=ctx)
+
+    batch_results = await asyncio.gather(*(_run_batch(i) for i in slices))
+    translated_all: list[str] = []
+    for part in batch_results:
+        translated_all.extend(part)
 
     try:
         cache_file.write_text(json.dumps(translated_all, ensure_ascii=False), encoding="utf-8")

@@ -154,15 +154,13 @@ def _wsola_speedup(pcm: bytes, speed: float = 1.24) -> bytes:
             ref = x[ref_start : ref_start + hop_out]
             lo = max(0, target_in - search)
             hi = min(x.size - win, target_in + search)
-            best_pos = target_in
-            best_corr = -1e30
-            # Step by 2 samples for speed while keeping phase-lock accurate
-            for cand in range(lo, hi, 2):
-                seg = x[cand : cand + hop_out]
-                corr = float(np.dot(ref, seg))
-                if corr > best_corr:
-                    best_corr = corr
-                    best_pos = cand
+            search_slice = x[lo : hi + hop_out]
+            if search_slice.size >= hop_out:
+                windows = np.lib.stride_tricks.sliding_window_view(search_slice, hop_out)[::2]
+                corrs = windows @ ref
+                best_pos = lo + int(np.argmax(corrs)) * 2
+            else:
+                best_pos = target_in
         else:
             best_pos = target_in
 
@@ -442,9 +440,15 @@ async def stream_narration_pcm(
             await head_tr_task
             step = 24
             ranges = list(range(head_end, total, step)) + list(range(0, first_idx, step))
-            for a in ranges:
+            sem = asyncio.Semaphore(4)
+
+            async def _tr_bounded(a: int) -> None:
                 b = min(a + step, total if a >= head_end else first_idx)
-                await _tr_slice(a, b)
+                async with sem:
+                    await _tr_slice(a, b)
+
+            if ranges:
+                await asyncio.gather(*(_tr_bounded(a) for a in ranges), return_exceptions=True)
             if len(vi_texts) == total:
                 try:
                     cache_file.write_text(

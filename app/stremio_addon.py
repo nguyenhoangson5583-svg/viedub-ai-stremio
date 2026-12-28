@@ -37,9 +37,11 @@ from app.config import (
 from app.detector import detect_dub_from_metadata
 from app.hls_manager import (
     HLS_SESSIONS,
-    ensure_hls_session,
-    get_segment_path,
-    read_playlist_text,
+    HlsSession,
+    build_vod_playlist,
+    ensure_vod_session,
+    get_or_seek_segment,
+    parse_segment_index,
     start_hls_reaper,
     stop_all_hls_sessions,
 )
@@ -74,7 +76,7 @@ async def _lifespan(app_instance: FastAPI):
         await stop_all_hls_sessions()
 
 
-app = FastAPI(title="VieDub AI v4 — Universal HLS + 6-Conn Accelerator", lifespan=_lifespan)
+app = FastAPI(title="VieDub AI v5 — Seekable VOD HLS + Direct Cloud Engine", lifespan=_lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -138,6 +140,19 @@ def _local_accel_url(direct_url: str, request: Request | None = None) -> tuple[s
     return aid, f"http://127.0.0.1:{port}/internal/accel/{aid}"
 
 
+def _media_input_for(direct_url: str, request: Request | None = None) -> tuple[str, bool]:
+    """
+    Returns `(input_url, is_direct_http)`.
+    - On Render Singapore (`USE_RANGE_ACCEL=0`), connects FFmpeg directly to HTTPS/R2 in C/OpenSSL
+      (~0% Python CPU, avoiding double-copy loopback overhead on 0.1 vCPU).
+    - On local PC / residential ISP (`USE_RANGE_ACCEL=1`), routes through the 6-conn Range Accelerator.
+    """
+    if settings.use_range_accel:
+        _, local_url = _local_accel_url(direct_url, request)
+        return local_url, False
+    return direct_url, True
+
+
 def _upstream_client() -> httpx.AsyncClient:
     global _UPSTREAM_HTTP
     if _UPSTREAM_HTTP is None or _UPSTREAM_HTTP.is_closed:
@@ -145,7 +160,7 @@ def _upstream_client() -> httpx.AsyncClient:
             timeout=5.5,
             follow_redirects=True,
             limits=httpx.Limits(max_keepalive_connections=20, max_connections=40),
-            headers={"User-Agent": "VieDubAI-Stremio/4.0"},
+            headers={"User-Agent": "VieDubAI-Stremio/5.0"},
         )
     return _UPSTREAM_HTTP
 
@@ -197,12 +212,12 @@ def _effective_cfg(raw_cfg: dict[str, Any]) -> dict[str, Any]:
 def _make_manifest(base_url: str, cfg_segment: str = "") -> dict[str, Any]:
     return {
         "id": "org.viedub.ai.thuyetminh",
-        "version": "4.0.0",
-        "name": "VieDub AI — Thuyết Minh Tiếng Việt (HLS Turbo)",
+        "version": "5.0.0",
+        "name": "VieDub AI — Thuyết Minh Tiếng Việt (VOD HLS Tua Được)",
         "description": (
-            "Phát chuẩn HLS (.m3u8) tương thích 100% TV LG webOS, điện thoại và máy tính; "
-            "tăng tốc tải 6 luồng HTTP Range kiểu TorBox (~4.3x), siêu nhẹ ~55MB RAM, "
-            "giọng thuyết minh tiếng Việt dứt khoát tự nhiên và tự giảm tiếng gốc."
+            "Phát chuẩn VOD HLS (.m3u8 có thanh thời lượng đầy đủ, tua mượt tới 50% hoặc bất kỳ phút nào) "
+            "tương thích LG webOS, điện thoại và máy tính; kết nối trực tiếp siêu nhẹ CPU, "
+            "không lỗi 404 xoay vòng, giọng thuyết minh tiếng Việt dứt khoát tự nhiên."
         ),
         "logo": "https://raw.githubusercontent.com/Stremio/stremio-web/development/images/stremio_symbol.png",
         "resources": ["stream", "subtitles"],
@@ -506,12 +521,15 @@ async def _prewarm_movie_everything(
         if not top_urls:
             return
         url = top_urls[0]
-        aid = register_accel_url(url)
-        target = get_accel_target(aid)
-        if target:
-            await probe_accel_target(target)
-        local_url = f"http://127.0.0.1:{port}/internal/accel/{aid}"
-        await inspect_source_media(local_url, timeout_sec=8.0, cache_key=url)
+        if settings.use_range_accel:
+            aid = register_accel_url(url)
+            target = get_accel_target(aid)
+            if target:
+                await probe_accel_target(target)
+            probe_url = f"http://127.0.0.1:{port}/internal/accel/{aid}"
+        else:
+            probe_url = url
+        await inspect_source_media(probe_url, timeout_sec=8.0, cache_key=url)
 
     async def _warm_subs() -> None:
         sub = await resolve_best_subtitle(media_type, video_id)
@@ -604,20 +622,20 @@ async def _handle_stream_request(
                 "g": cfg["geminiKey"],
             }
         )
-        badge = " ⚡ HLS Turbo" if rank_idx < 2 and tv_score >= 150 else (" ⭐ Mượt" if tv_score >= 120 else "")
+        badge = " ⚡ VOD Turbo" if rank_idx < 2 and tv_score >= 150 else (" ⭐ Mượt" if tv_score >= 120 else "")
         size_info = f" • {size_tag}" if size_tag else ""
-        # Universal HLS playlist URL — plays natively on LG webOS, iOS, Android, Web & Desktop!
+        # Seekable VOD HLS playlist URL — full movie timeline & 50% seeking on LG webOS / all devices!
         hls_url = f"{base_url}/hls/{token}/index.m3u8"
         ai_entries.append(
             {
                 "name": f"🎙️ VieDub AI{badge}\n{orig_name}",
                 "title": (
-                    f"🚀 HLS 6 luồng • Giọng {voice_label} ({int(cfg['speed']*100)}%) • Tiếng gốc {int(cfg['duck'] * 100)}%{size_info}\n"
+                    f"🚀 VOD HLS (tua mượt) • Giọng {voice_label} ({int(cfg['speed']*100)}%) • Tiếng gốc {int(cfg['duck'] * 100)}%{size_info}\n"
                     f"{orig_title}"
                 ),
                 "url": hls_url,
                 "behaviorHints": {
-                    "bingeGroup": f"viedub-v4-{cfg['voice']}-{rank_idx}",
+                    "bingeGroup": f"viedub-v5-{cfg['voice']}-{rank_idx}",
                 },
             }
         )
@@ -666,20 +684,23 @@ async def _resolve_playable_source(
     media_type: str,
     video_id: str,
     primary_url: str,
-) -> tuple[str, str, MediaProbeInfo]:
+) -> tuple[str, str, bool, MediaProbeInfo]:
     """
-    Returns `(upstream_url, local_accel_url, probe)`.
-    Uses the 6-connection loopback accelerator for fast header probing AND caps failover
-    to at most 2 backup candidates so we NEVER cascade into a 25s 502 timeout!
+    Returns `(upstream_url, input_url, is_direct_http, probe)`.
+    - On Render (`USE_RANGE_ACCEL=0`), probes and streams directly over HTTPS/R2.
+    - On local PC (`USE_RANGE_ACCEL=1`), routes through the 6-connection loopback accelerator.
+    Caps failover to at most 2 backup candidates so we NEVER cascade into a 25s 502 timeout.
     """
-    async def _try_one(url: str) -> tuple[str, str, MediaProbeInfo] | None:
-        aid, local_url = _local_accel_url(url, request)
-        target = get_accel_target(aid)
-        if target:
-            await probe_accel_target(target)
-        probe = await inspect_source_media(local_url, timeout_sec=8.5, cache_key=url)
+    async def _try_one(url: str) -> tuple[str, str, bool, MediaProbeInfo] | None:
+        input_url, is_direct = _media_input_for(url, request)
+        if not is_direct:
+            aid = register_accel_url(url)
+            target = get_accel_target(aid)
+            if target:
+                await probe_accel_target(target)
+        probe = await inspect_source_media(input_url, timeout_sec=8.5, cache_key=url)
         if probe.reachable:
-            return url, local_url, probe
+            return url, input_url, is_direct, probe
         return None
 
     res = await _try_one(primary_url)
@@ -783,8 +804,59 @@ async def internal_accel_proxy(request: Request, aid: str) -> Response:
 
 
 # ---------------------------------------------------------------------------
-# Universal HLS Routes (.m3u8 + 3s .ts MPEG-TS segments) for LG webOS & all devices
+# Seekable VOD HLS Routes (.m3u8 + on-demand seekable .ts segments)
 # ---------------------------------------------------------------------------
+
+async def _ensure_session_from_token(
+    request: Request,
+    token: str,
+    payload: dict[str, Any],
+    start_seg: int = 0,
+) -> HlsSession:
+    sid = _session_id_for(token, payload)
+    existing = HLS_SESSIONS.get(sid)
+    if existing is not None:
+        existing.last_access = time.monotonic()
+        return existing
+
+    media_type = str(payload.get("t") or "movie")
+    video_id = str(payload.get("i") or "")
+    primary_url = str(payload.get("u") or "")
+    voice = str(payload.get("v") or settings.default_voice)
+    if voice not in VOICE_OPTIONS:
+        voice = settings.default_voice
+    duck_vol = float(payload.get("d", settings.default_duck_volume))
+    voice_vol = float(payload.get("w", settings.default_voice_volume))
+    speech_speed = float(payload.get("s", settings.default_speech_speed))
+    gemini_key = str(payload.get("g") or settings.gemini_api_key).strip()
+
+    sub_task = asyncio.create_task(resolve_best_subtitle(media_type, video_id))
+    _, input_url, is_direct, probe = await _resolve_playable_source(request, media_type, video_id, primary_url)
+
+    passthrough_spec: str | None = None
+    if probe.has_native_vi_audio and probe.vi_audio_spec:
+        if not sub_task.done():
+            sub_task.cancel()
+        sub_task = None
+        passthrough_spec = probe.vi_audio_spec
+
+    return await ensure_vod_session(
+        sid=sid,
+        video_input_url=input_url,
+        is_direct_http=is_direct,
+        probe=probe,
+        media_type=media_type,
+        video_id=video_id,
+        voice=voice,
+        duck_volume=duck_vol,
+        voice_volume=voice_vol,
+        speech_speed=speech_speed,
+        gemini_key=gemini_key,
+        sub_task=sub_task,
+        passthrough_audio_spec=passthrough_spec,
+        start_seg=start_seg,
+    )
+
 
 @app.api_route("/hls/{token}/index.m3u8", methods=["GET", "HEAD"])
 async def hls_playlist(request: Request, token: str) -> Response:
@@ -799,86 +871,45 @@ async def hls_playlist(request: Request, token: str) -> Response:
     if request.method == "HEAD":
         return Response(status_code=200, media_type="application/vnd.apple.mpegurl", headers=headers)
 
-    sid = _session_id_for(token, payload)
-    existing = HLS_SESSIONS.get(sid)
-    if existing:
-        text = read_playlist_text(existing)
-        if text and "seg_00000.ts" in text:
-            return Response(content=text, media_type="application/vnd.apple.mpegurl", headers=headers)
-
-    media_type = str(payload.get("t") or "movie")
-    video_id = str(payload.get("i") or "")
-    primary_url = str(payload.get("u") or "")
-    voice = str(payload.get("v") or settings.default_voice)
-    if voice not in VOICE_OPTIONS:
-        voice = settings.default_voice
-    duck_vol = float(payload.get("d", settings.default_duck_volume))
-    voice_vol = float(payload.get("w", settings.default_voice_volume))
-    speech_speed = float(payload.get("s", settings.default_speech_speed))
-    gemini_key = str(payload.get("g") or settings.gemini_api_key).strip()
-
-    sub_task = asyncio.create_task(resolve_best_subtitle(media_type, video_id))
-    _, local_accel_url, probe = await _resolve_playable_source(request, media_type, video_id, primary_url)
-
-    if probe.has_native_vi_audio and probe.vi_audio_spec:
-        if not sub_task.done():
-            sub_task.cancel()
-        session = await ensure_hls_session(
-            sid=sid,
-            local_accel_url=local_accel_url,
-            probe=probe,
-            pcm_stream=None,
-            passthrough_audio_spec=probe.vi_audio_spec,
-        )
-    else:
-        pcm_generator = stream_narration_pcm(
-            cues_future=sub_task,
-            cache_key=f"{media_type}:{video_id}",
-            voice=voice,
-            gemini_api_key=gemini_key or None,
-            speech_speed=speech_speed,
-        )
-        session = await ensure_hls_session(
-            sid=sid,
-            local_accel_url=local_accel_url,
-            probe=probe,
-            pcm_stream=pcm_generator,
-            duck_volume=duck_vol,
-            voice_volume=voice_vol,
-        )
-
-    playlist_text = read_playlist_text(session)
-    if not playlist_text:
-        raise HTTPException(status_code=502, detail="Không thể khởi tạo danh sách phát HLS.")
+    session = await _ensure_session_from_token(request, token, payload, start_seg=0)
+    playlist_text = build_vod_playlist(session.duration_sec, session.seg_duration)
     return Response(content=playlist_text, media_type="application/vnd.apple.mpegurl", headers=headers)
 
 
 @app.api_route("/hls/{token}/{segment_name}", methods=["GET", "HEAD"])
 async def hls_segment(request: Request, token: str, segment_name: str) -> Response:
-    if not segment_name.endswith(".ts"):
+    seg_idx = parse_segment_index(segment_name)
+    if seg_idx is None:
         raise HTTPException(status_code=404, detail="Không tìm thấy đoạn video.")
     payload = _decode_play_token(token)
     if not payload:
         raise HTTPException(status_code=404, detail="Phiên HLS không hợp lệ.")
+
     sid = _session_id_for(token, payload)
     session = HLS_SESSIONS.get(sid)
-    if not session:
-        raise HTTPException(status_code=404, detail="Phiên HLS đã đóng.")
+    if session is None:
+        if request.method == "HEAD":
+            return Response(status_code=200, media_type="video/mp2t", headers={"Access-Control-Allow-Origin": "*"})
+        session = await _ensure_session_from_token(request, token, payload, start_seg=seg_idx)
 
-    seg_path = get_segment_path(session, segment_name)
+    seg_path = await get_or_seek_segment(session, seg_idx, timeout_sec=24.0)
     if seg_path is None:
-        raise HTTPException(status_code=404, detail="Đoạn video chưa sẵn sàng.")
+        raise HTTPException(status_code=404, detail="Đoạn video đã kết thúc hoặc chuyển vị trí tua.")
 
     if request.method == "HEAD":
         return Response(
             status_code=200,
             media_type="video/mp2t",
-            headers={"Content-Length": str(seg_path.stat().st_size), "Cache-Control": "public, max-age=300"},
+            headers={
+                "Content-Length": str(seg_path.stat().st_size),
+                "Cache-Control": "public, max-age=3600",
+                "Access-Control-Allow-Origin": "*",
+            },
         )
     return FileResponse(
         seg_path,
         media_type="video/mp2t",
-        headers={"Cache-Control": "public, max-age=300", "Access-Control-Allow-Origin": "*"},
+        headers={"Cache-Control": "public, max-age=3600", "Access-Control-Allow-Origin": "*"},
     )
 
 
@@ -910,7 +941,7 @@ async def configure_page(request: Request, config_b64: str | None = None) -> Res
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>VieDub AI v4.0 — Universal HLS + 6-Luồng Turbo cho LG webOS</title>
+<title>VieDub AI v5.0 — Seekable VOD HLS cho LG webOS</title>
 <style>
   :root {{ --bg:#090d16; --card:#121a2b; --line:#22304d; --text:#eef2ff; --muted:#9fb0d0; --accent:#38bdf8; --ok:#22c55e; }}
   * {{ box-sizing:border-box; }}
@@ -940,12 +971,12 @@ async def configure_page(request: Request, config_b64: str | None = None) -> Res
 </head>
 <body>
 <div class="wrap">
-  <h1>🚀 VieDub AI v4.0 — Universal HLS &amp; Tăng Tốc 6 Luồng</h1>
-  <p class="sub">Thiết kế lại toàn diện chuẩn TorBox/Apple HLS (<code>.m3u8</code> + 3s <code>.ts</code>): tăng tốc tải nguồn phim gấp 4.3× qua 6 kết nối Range song song, siêu nhẹ ~55MB RAM (0% nghẽn CPU), tương thích 100% TV LG webOS, điện thoại và máy tính!</p>
+  <h1>🚀 VieDub AI v5.0 — VOD HLS Tua Mượt &amp; Direct Cloud</h1>
+  <p class="sub">Kiến trúc VOD HLS (<code>#EXT-X-PLAYLIST-TYPE:VOD</code> + <code>#EXT-X-ENDLIST</code>) có đầy đủ thanh thời lượng để tua thẳng tới 50% hoặc bất kỳ phút nào, chờ segment thông minh không còn lỗi 404 xoay vòng, kết nối trực tiếp siêu nhẹ CPU (~0% loopback overhead) trên Cloud!</p>
   <div class="badges">
-    <span class="badge ok">FFmpeg HLS: {'Sẵn sàng' if ffmpeg_ok else 'Chưa cài'}</span>
-    <span class="badge ok">6-Conn HTTP Range Accelerator</span>
-    <span class="badge ok">Siêu nhẹ ~55 MB RAM (0% CPU TTS)</span>
+    <span class="badge ok">FFmpeg VOD HLS: {'Sẵn sàng' if ffmpeg_ok else 'Chưa cài'}</span>
+    <span class="badge ok">Tua phim toàn thời lượng (0%–100%)</span>
+    <span class="badge ok">Direct Cloud / {'Range Accel ON' if settings.use_range_accel else 'Zero-Loopback'}</span>
     <span class="badge">Keep-Alive: {base_url}/healthz</span>
   </div>
 
@@ -989,8 +1020,8 @@ async def configure_page(request: Request, config_b64: str | None = None) -> Res
     <div class="card">
       <h2>📺 Cách xem mượt trên LG webOS &amp; mọi thiết bị</h2>
       <ol class="steps">
-        <li>Link addon cũ bạn đã cài <b>tự động chạy v4.0 HLS</b> — chỉ cần thoát phim ra vào lại để nhận link <code>.m3u8</code> mới!</li>
-        <li>Ưu tiên bấm dòng đầu tiên có nhãn <b>🎙️ VieDub AI ⚡ HLS Turbo</b> (được kéo 6 luồng song song, ~2–4GB, không xoay vòng).</li>
+        <li>Link addon cũ bạn đã cài <b>tự động chạy v5.0 VOD HLS</b> — chỉ cần thoát phim ra vào lại để nhận thanh tua đầy đủ!</li>
+        <li>Ưu tiên bấm dòng đầu tiên có nhãn <b>🎙️ VieDub AI ⚡ VOD Turbo</b> (~1.5–4.5GB 1080p để chạy mượt và tua nhanh nhất).</li>
         <li>Dán <code>{base_url}/healthz</code> vào UptimeRobot / cron-job.org (5 phút/lần) để server không ngủ sau 15 phút nghỉ.</li>
       </ol>
 
@@ -1135,13 +1166,13 @@ async def play_dubbed_stream(request: Request, token: str) -> Response:
     gemini_key = str(payload.get("g") or settings.gemini_api_key).strip()
 
     sub_task = asyncio.create_task(resolve_best_subtitle(media_type, video_id))
-    _, local_accel_url, probe = await _resolve_playable_source(request, media_type, video_id, primary_url)
+    _, input_url, _, probe = await _resolve_playable_source(request, media_type, video_id, primary_url)
 
     if probe.has_native_vi_audio and probe.vi_audio_spec:
         if not sub_task.done():
             sub_task.cancel()
         return StreamingResponse(
-            stream_passthrough_video(local_accel_url, probe, audio_spec=probe.vi_audio_spec),
+            stream_passthrough_video(input_url, probe, audio_spec=probe.vi_audio_spec),
             media_type="video/mp4",
             headers=headers,
         )
@@ -1155,7 +1186,7 @@ async def play_dubbed_stream(request: Request, token: str) -> Response:
     )
     return StreamingResponse(
         stream_dubbed_video_realtime(
-            video_url=local_accel_url,
+            video_url=input_url,
             pcm_stream=pcm_generator,
             probe=probe,
             duck_volume=duck_vol,
@@ -1173,10 +1204,13 @@ async def api_status(request: Request) -> Response:
     return JSONResponse(
         {
             "ok": True,
-            "version": "4.0.0",
-            "engine": "hls-6conn-accelerator-turbo",
+            "version": "5.0.0",
+            "engine": "vod-hls-seekable-direct",
+            "use_range_accel": settings.use_range_accel,
+            "max_hls_sessions": settings.max_hls_sessions,
+            "hls_segment_seconds": settings.hls_segment_seconds,
             "active_hls_sessions": len(HLS_SESSIONS),
-            "service": "VieDub AI - Universal HLS + 6-Conn Range Accelerator",
+            "service": "VieDub AI - Seekable VOD HLS + Direct Cloud Engine",
             "ffmpeg": bool(find_ffmpeg()),
             "ffprobe": bool(find_ffprobe()),
             "lan_ip": get_lan_ip(),
