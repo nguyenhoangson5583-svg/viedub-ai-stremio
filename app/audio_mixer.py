@@ -56,28 +56,25 @@ class MediaProbeInfo:
     probed_at: float = 0.0
 
 
-# In-memory probe cache + deduplicated in-flight probe tasks -> eliminates double-probe latency!
 _PROBE_CACHE: dict[str, MediaProbeInfo] = {}
 _INFLIGHT_PROBES: dict[str, asyncio.Task[MediaProbeInfo]] = {}
 
 
-async def _run_probe(video_url: str, timeout_sec: float = 4.5) -> MediaProbeInfo:
+async def _run_probe(video_url: str, timeout_sec: float = 8.0, seekable_zero: bool = False) -> MediaProbeInfo:
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
         return MediaProbeInfo(reachable=False, error="Missing FFmpeg")
 
+    seek_args = ["-seekable", "0"] if seekable_zero else []
     cmd = [
         ffmpeg,
         "-nostdin",
         "-hide_banner",
-        "-user_agent",
-        "Mozilla/5.0 (SmartTV; Linux; Tizen/webOS) VieDubAI/3.0",
-        "-fflags",
-        "+nobuffer",
+        *seek_args,
         "-analyzeduration",
-        "600000",
+        "1200000",
         "-probesize",
-        "655360",
+        "1200000",
         "-i",
         video_url,
     ]
@@ -92,6 +89,9 @@ async def _run_probe(video_url: str, timeout_sec: float = 4.5) -> MediaProbeInfo
         if proc.returncode is None:
             proc.kill()
             await proc.wait()
+        if not seekable_zero:
+            # Retry once with -seekable 0 to avoid slow end-of-file MKV Cues seeks
+            return await _run_probe(video_url, timeout_sec=6.0, seekable_zero=True)
         return MediaProbeInfo(reachable=False, error="Upstream stream timed out")
 
     stderr_text = stderr_bytes.decode("utf-8", errors="ignore")
@@ -126,7 +126,12 @@ async def _run_probe(video_url: str, timeout_sec: float = 4.5) -> MediaProbeInfo
                 lang = (am.group(2) or "").strip().lower()
                 info.audio_langs.append(lang or "und")
                 low_line = line.lower()
-                if lang in {"vie", "vi", "vn"} or "vietnamese" in low_line or "thuyet minh" in low_line or "thuyết minh" in low_line:
+                if (
+                    lang in {"vie", "vi", "vn"}
+                    or "vietnamese" in low_line
+                    or "thuyet minh" in low_line
+                    or "thuyết minh" in low_line
+                ):
                     info.has_native_vi_audio = True
                     info.vi_audio_spec = spec
                 score = _ORIGINAL_LANG_PRIORITY.get(lang, 50)
@@ -144,27 +149,28 @@ async def _run_probe(video_url: str, timeout_sec: float = 4.5) -> MediaProbeInfo
     return info
 
 
-async def inspect_source_media(video_url: str, timeout_sec: float = 4.5) -> MediaProbeInfo:
-    """Cached, deduplicated ultra-fast (< 0.8s, 0ms when prewarmed!) media stream header inspector."""
-    cached = _PROBE_CACHE.get(video_url)
+async def inspect_source_media(video_url: str, timeout_sec: float = 8.0, cache_key: str | None = None) -> MediaProbeInfo:
+    """Cached, deduplicated media stream header inspector (prefers local 6-conn accelerated URL)."""
+    ck = cache_key or video_url
+    cached = _PROBE_CACHE.get(ck)
     if cached is not None and cached.reachable and (time.monotonic() - cached.probed_at) < 1800:
         return cached
 
-    inflight = _INFLIGHT_PROBES.get(video_url)
+    inflight = _INFLIGHT_PROBES.get(ck)
     if inflight is None or inflight.done():
         inflight = asyncio.create_task(_run_probe(video_url, timeout_sec=timeout_sec))
-        _INFLIGHT_PROBES[video_url] = inflight
+        _INFLIGHT_PROBES[ck] = inflight
 
     try:
         res = await asyncio.shield(inflight)
     finally:
-        if _INFLIGHT_PROBES.get(video_url) is inflight and inflight.done():
-            _INFLIGHT_PROBES.pop(video_url, None)
+        if _INFLIGHT_PROBES.get(ck) is inflight and inflight.done():
+            _INFLIGHT_PROBES.pop(ck, None)
 
     if res.reachable:
         if len(_PROBE_CACHE) > 150:
             _PROBE_CACHE.clear()
-        _PROBE_CACHE[video_url] = res
+        _PROBE_CACHE[ck] = res
     return res
 
 
@@ -199,9 +205,8 @@ async def stream_dubbed_video_realtime(
     voice_volume: float | None = None,
 ) -> AsyncIterator[bytes]:
     """
-    Ultra-low-latency (~1.2-2.0s TTFB) video + Vietnamese neural voice muxer.
-    - Single FFmpeg process with `-c:v copy` (0% video re-encoding CPU!).
-    - Minimal 640KB input probe + 1.5s fragmented MP4 flushing for instant LG webOS playback.
+    Legacy `/play/{token}/viedub.mp4` fallback muxer (fixed: NO `-max_interleave_delta 0`,
+    NO `-frag_duration`, NO `-fflags +nobuffer`, and `stderr=DEVNULL` to prevent deadlocks).
     """
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
@@ -211,7 +216,10 @@ async def stream_dubbed_video_realtime(
     if probe.has_audio:
         filter_complex = build_ducking_filter(duck_volume, voice_volume, audio_spec=probe.audio_stream_spec)
     else:
-        filter_complex = f"[1:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume={voice_vol:.2f}[aout]"
+        filter_complex = (
+            f"[1:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"volume={voice_vol:.2f}[aout]"
+        )
 
     video_tag_args = ["-tag:v", "hvc1"] if probe.video_codec in {"hevc", "h265"} else []
 
@@ -222,22 +230,6 @@ async def stream_dubbed_video_realtime(
         "error",
         "-threads",
         "2",
-        "-user_agent",
-        "Mozilla/5.0 (SmartTV; Linux; Tizen/webOS) VieDubAI/3.0",
-        "-reconnect",
-        "1",
-        "-reconnect_streamed",
-        "1",
-        "-reconnect_delay_max",
-        "4",
-        "-fflags",
-        "+nobuffer+genpts",
-        "-analyzeduration",
-        "600000",
-        "-probesize",
-        "655360",
-        "-thread_queue_size",
-        "1024",
         "-i",
         video_url,
         "-thread_queue_size",
@@ -266,17 +258,11 @@ async def stream_dubbed_video_realtime(
         "-c:a",
         "aac",
         "-b:a",
-        "192k",
+        "160k",
         "-ac",
         "2",
-        "-max_interleave_delta",
-        "0",
         "-movflags",
         "frag_keyframe+empty_moov+default_base_moof",
-        "-frag_duration",
-        "1500000",
-        "-flush_packets",
-        "1",
         "-f",
         "mp4",
         "pipe:1",
@@ -286,7 +272,7 @@ async def stream_dubbed_video_realtime(
         *cmd,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
     )
 
     async def _feed_pcm() -> None:
@@ -336,7 +322,7 @@ async def stream_passthrough_video(
     probe: MediaProbeInfo,
     audio_spec: str | None = None,
 ) -> AsyncIterator[bytes]:
-    """Fast remux passthrough for streams that already contain Vietnamese audio or have no external subtitles."""
+    """Legacy `/play/` remux passthrough (fixed: clean fMP4 flags + stderr=DEVNULL)."""
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
         raise RuntimeError("Không tìm thấy FFmpeg.")
@@ -345,7 +331,7 @@ async def stream_passthrough_video(
     chosen_audio = audio_spec or probe.vi_audio_spec or probe.audio_stream_spec
     map_args = ["-map", probe.video_stream_spec]
     if probe.has_audio:
-        map_args.extend(["-map", chosen_audio, "-c:a", "aac", "-b:a", "192k", "-ac", "2"])
+        map_args.extend(["-map", chosen_audio, "-c:a", "aac", "-b:a", "160k", "-ac", "2"])
 
     cmd = [
         ffmpeg,
@@ -354,20 +340,6 @@ async def stream_passthrough_video(
         "error",
         "-threads",
         "2",
-        "-user_agent",
-        "Mozilla/5.0 (SmartTV; Linux; Tizen/webOS) VieDubAI/3.0",
-        "-reconnect",
-        "1",
-        "-reconnect_streamed",
-        "1",
-        "-reconnect_delay_max",
-        "4",
-        "-fflags",
-        "+nobuffer+genpts",
-        "-analyzeduration",
-        "600000",
-        "-probesize",
-        "655360",
         "-i",
         video_url,
         *map_args,
@@ -376,10 +348,6 @@ async def stream_passthrough_video(
         *video_tag_args,
         "-movflags",
         "frag_keyframe+empty_moov+default_base_moof",
-        "-frag_duration",
-        "1500000",
-        "-flush_packets",
-        "1",
         "-f",
         "mp4",
         "pipe:1",
@@ -412,7 +380,7 @@ async def create_demo_dubbed_video(
     voice_volume: float = 1.45,
     duration_sec: int = 12,
 ) -> Path:
-    """Create a self-contained demo MP4 showing original background sound dynamically ducked under crisp Vietnamese neural voice."""
+    """Create a self-contained demo MP4 showing original background sound dynamically ducked under crisp Vietnamese voice."""
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
         raise RuntimeError("Không tìm thấy FFmpeg.")
@@ -453,7 +421,7 @@ async def create_demo_dubbed_video(
         "-c:a",
         "aac",
         "-b:a",
-        "192k",
+        "160k",
         "-ac",
         "2",
         "-shortest",

@@ -11,11 +11,8 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT_DIR / ".env")
 
 CACHE_DIR = ROOT_DIR / "cache"
-for _sub in ("subs", "tts", "audio", "demo", "jobs"):
+for _sub in ("subs", "tts", "audio", "demo", "jobs", "hls"):
     (CACHE_DIR / _sub).mkdir(parents=True, exist_ok=True)
-
-MODELS_DIR = ROOT_DIR / "models"
-MODELS_DIR.mkdir(parents=True, exist_ok=True)
 
 
 class Settings(BaseModel):
@@ -33,7 +30,7 @@ class Settings(BaseModel):
     default_voice: str = os.getenv("DEFAULT_VOICE", "vi-VN-HoaiMyNeural")
     default_duck_volume: float = float(os.getenv("DEFAULT_DUCK_VOLUME", "0.20"))
     default_voice_volume: float = float(os.getenv("DEFAULT_VOICE_VOLUME", "1.45"))
-    default_speech_speed: float = float(os.getenv("DEFAULT_SPEECH_SPEED", "1.20"))
+    default_speech_speed: float = float(os.getenv("DEFAULT_SPEECH_SPEED", "1.22"))
     gemini_api_key: str = os.getenv("GEMINI_API_KEY", "")
     gemini_model: str = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
     max_tts_concurrency: int = int(os.getenv("MAX_TTS_CONCURRENCY", "2"))
@@ -44,19 +41,17 @@ class Settings(BaseModel):
 settings = Settings()
 
 VOICE_OPTIONS = {
-    "vi-VN-HoaiMyNeural": "Nữ Miền Bắc — Minh Anh (Dứt khoát, chuẩn thuyết minh phim)",
-    "vi-VN-NamMinhNeural": "Nam Miền Bắc — Quang Huy (Trầm ấm, rõ ràng, dứt khoát)",
-    "vi-VN-YenNhi": "Nữ Miền Nam — Yến Nhi (Tự nhiên, truyền cảm, sống động)",
-    "vi-VN-NgocLan": "Nữ Miền Bắc — Ngọc Lan (Truyền cảm, êm ái)",
-    "vi-VN-ThuHa": "Nữ Miền Bắc — Thu Hà (Nhẹ nhàng, trong trẻo)",
+    "vi-VN-HoaiMyNeural": "Nữ — Hoài My (Dứt khoát, truyền cảm, chuẩn phim)",
+    "vi-VN-NamMinhNeural": "Nam — Nam Minh (Trầm ấm, rõ ràng, dứt khoát)",
+    "vi-VN-HoaiMyFast": "Nữ — Hoài My Nhịp Nhanh (Chuyên phim hành động)",
+    "vi-VN-NamMinhFast": "Nam — Nam Minh Nhịp Nhanh (Chuyên phim hành động)",
 }
 
-PIPER_SPEAKER_MAP = {
-    "vi-VN-HoaiMyNeural": 1,   # Minh Anh (firm, crisp register)
-    "vi-VN-NamMinhNeural": 2,  # Quang Huy (male)
-    "vi-VN-YenNhi": 4,         # Yến Nhi (female South)
-    "vi-VN-NgocLan": 0,        # Ngọc Lan (female North general)
-    "vi-VN-ThuHa": 3,          # Thu Hà (female North soft)
+NEURAL_VOICE_MAP: dict[str, tuple[str, float]] = {
+    "vi-VN-HoaiMyNeural": ("vi-VN-HoaiMyNeural", 0.0),
+    "vi-VN-NamMinhNeural": ("vi-VN-NamMinhNeural", 0.0),
+    "vi-VN-HoaiMyFast": ("vi-VN-HoaiMyNeural", 0.07),
+    "vi-VN-NamMinhFast": ("vi-VN-NamMinhNeural", 0.07),
 }
 
 

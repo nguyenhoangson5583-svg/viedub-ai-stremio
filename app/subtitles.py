@@ -27,10 +27,10 @@ def _client() -> httpx.AsyncClient:
     global _SUB_HTTP
     if _SUB_HTTP is None or _SUB_HTTP.is_closed:
         _SUB_HTTP = httpx.AsyncClient(
-            timeout=6.0,
+            timeout=9.0,
             follow_redirects=True,
             limits=httpx.Limits(max_keepalive_connections=12, max_connections=24),
-            headers={"User-Agent": "VieDubAI-Stremio/3.0"},
+            headers={"User-Agent": "VieDubAI-Stremio/4.0"},
         )
     return _SUB_HTTP
 
@@ -78,22 +78,24 @@ async def fetch_subtitle_text(url: str) -> str:
 
 async def resolve_best_subtitle(media_type: str, video_id: str) -> SubtitleResult | None:
     """
-    Parallel fetch + quality scoring across OpenSubtitles v3 candidates.
-    - Instant 0ms return from memory cache if already prewarmed during /stream/...
-    - Avoids 15-line 'Forced' partial subs when a complete 1,000-line dialogue SRT exists!
-    - Strongly prefers complete human-translated Vietnamese subtitles over machine translation.
+    Parallel fetch + quality scoring across OpenSubtitles v3 candidates with automatic retry.
     """
     mem_key = f"{media_type}:{video_id}"
     if mem_key in _MEM_SUB_CACHE:
         return _MEM_SUB_CACHE[mem_key]
 
     url = f"{settings.opensubtitles_addon}/subtitles/{media_type}/{video_id}.json"
-    try:
-        resp = await _client().get(url)
-        if resp.status_code != 200:
-            return None
-        data = resp.json()
-    except Exception:
+    data = None
+    for attempt in range(2):
+        try:
+            resp = await _client().get(url)
+            if resp.status_code == 200:
+                data = resp.json()
+                break
+        except Exception:
+            if attempt == 0:
+                await asyncio.sleep(0.35)
+    if not data:
         return None
 
     subs = data.get("subtitles") or []
@@ -112,7 +114,7 @@ async def resolve_best_subtitle(media_type: str, video_id: str) -> SubtitleResul
         if not sub_url:
             return None
         try:
-            text = await asyncio.wait_for(fetch_subtitle_text(sub_url), timeout=4.5)
+            text = await asyncio.wait_for(fetch_subtitle_text(sub_url), timeout=6.5)
             cues = parse_srt(text)
             if len(cues) < 5:
                 return None
@@ -134,14 +136,13 @@ async def resolve_best_subtitle(media_type: str, video_id: str) -> SubtitleResul
 
     def _score(r: SubtitleResult) -> float:
         n = len(r.cues)
-        # Reject partial/forced-only track (<25% of full dialogue count) if full track exists
         completeness = n / max(1, max_cues)
         if max_cues >= 120 and completeness < 0.25:
             return -1000.0 + n
         span_min = (r.cues[-1].end_ms - r.cues[0].start_ms) / 60_000.0
         score = completeness * 300.0 + min(180.0, span_min * 1.5)
         if r.is_vietnamese:
-            score += 450.0  # Human Vietnamese translation beats machine translation
+            score += 450.0
         elif _is_en_lang(r.lang):
             score += 120.0
         return score

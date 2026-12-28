@@ -72,35 +72,40 @@ def clean_subtitle_text(text: str) -> str:
 
 
 def parse_srt(content: str) -> list[SubtitleCue]:
-    """Parse SRT or WEBVTT content into crisp, non-overlapping SubtitleCue objects."""
-    content = content.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff")
+    """
+    Parse SRT or WEBVTT content into crisp, non-overlapping SubtitleCue objects.
+    Handles malformed double-CRLF (`\\r\\r\\n` -> `\\n\\n`) files from OpenSubtitles v3 where
+    every line is separated by a blank line!
+    """
+    content = content.replace("\r\r\n", "\n").replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff")
     if content.startswith("WEBVTT"):
         parts = content.split("\n\n", 1)
         content = parts[1] if len(parts) > 1 else ""
 
-    blocks = re.split(r"\n{2,}", content.strip())
+    matches = list(_TIME_RE.finditer(content))
     cues: list[SubtitleCue] = []
     idx = 1
 
-    for block in blocks:
-        lines = [line.strip() for line in block.split("\n") if line.strip()]
-        if not lines:
-            continue
-        time_line_idx = next((i for i, l in enumerate(lines) if "-->" in l), None)
-        if time_line_idx is None:
-            continue
-        match = _TIME_RE.search(lines[time_line_idx])
-        if not match:
-            continue
+    for i, match in enumerate(matches):
         start_ms = _to_ms(*match.groups()[:4])
         end_ms = _to_ms(*match.groups()[4:])
         if end_ms <= start_ms:
             end_ms = start_ms + 1400
-        # Cap abnormally stuck subtitle timestamps (e.g. 30s lingering line) to 7s max
         if end_ms - start_ms > 7500:
             end_ms = start_ms + 7500
 
-        raw_text = " ".join(lines[time_line_idx + 1 :])
+        text_start = match.end()
+        if i + 1 < len(matches):
+            # Take text up to the next timestamp line, stripping the next cue's trailing numeric index
+            raw_chunk = content[text_start : matches[i + 1].start()]
+            chunk_lines = [l.strip() for l in raw_chunk.split("\n") if l.strip()]
+            if chunk_lines and chunk_lines[-1].isdigit():
+                chunk_lines = chunk_lines[:-1]
+        else:
+            raw_chunk = content[text_start:]
+            chunk_lines = [l.strip() for l in raw_chunk.split("\n") if l.strip()]
+
+        raw_text = " ".join(chunk_lines)
         text = clean_subtitle_text(raw_text)
         if not text:
             continue
