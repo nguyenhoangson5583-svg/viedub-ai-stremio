@@ -163,7 +163,7 @@ def _effective_cfg(raw_cfg: dict[str, Any]) -> dict[str, Any]:
 def _make_manifest(base_url: str, cfg_segment: str = "") -> dict[str, Any]:
     return {
         "id": "org.viedub.ai.thuyetminh",
-        "version": "3.0.0",
+        "version": "3.2.0",
         "name": "VieDub AI — Thuyết Minh Tiếng Việt Siêu Tốc",
         "description": (
             "Thuyết minh tiếng Việt bằng giọng Neural Studio C++ (Piper v3 Bắc/Nam, Nam/Nữ) "
@@ -434,27 +434,18 @@ async def _prewarm_movie_everything(
         _PREWARMED_MOVIES.clear()
     _PREWARMED_MOVIES.add(key)
 
-    probe_coros = [inspect_source_media(u, timeout_sec=4.0) for u in top_urls[:3]]
+    # ZERO CPU burn during stream listing! Only pre-probe #1 video header + pre-fetch/translate subtitles over pure async I/O,
+    # leaving 100% of Render's CPU ready for instant FFmpeg startup + Line #1 ONNX voice when user clicks Play!
+    probe_coros = [inspect_source_media(u, timeout_sec=4.0) for u in top_urls[:1]]
 
-    async def _warm_subs_and_voice() -> None:
-        await warmup_tts_engine()
+    async def _warm_subs_only() -> None:
         sub = await resolve_best_subtitle(media_type, video_id)
-        if not sub or not sub.cues:
+        if not sub or not sub.cues or sub.is_vietnamese:
             return
         opening = sub.cues[:14]
-        if sub.is_vietnamese:
-            vi_lines = [c.text for c in opening]
-        else:
-            vi_lines = await translate_text_batch([c.text for c in opening], gemini_api_key=gemini_key or None)
-        for idx in range(min(5, len(opening))):
-            win = (
-                max(opening[idx].duration_ms, opening[idx + 1].start_ms - opening[idx].start_ms - 55)
-                if idx + 1 < len(opening)
-                else opening[idx].duration_ms + 900
-            )
-            await synthesize_cue_pcm_bytes(vi_lines[idx], voice, win, speech_speed=speech_speed)
+        await translate_text_batch([c.text for c in opening], gemini_api_key=gemini_key or None)
 
-    await asyncio.gather(*probe_coros, _warm_subs_and_voice(), return_exceptions=True)
+    await asyncio.gather(*probe_coros, _warm_subs_only(), return_exceptions=True)
 
 
 async def _handle_stream_request(
@@ -937,8 +928,8 @@ async def api_status(request: Request) -> Response:
     return JSONResponse(
         {
             "ok": True,
-            "version": "3.0.0",
-            "engine": "piper-v3-onnx-studio-realtime",
+            "version": "3.2.0",
+            "engine": "piper-v3-studio-spinlock-free-turbo",
             "piper_loaded": is_piper_loaded(),
             "service": "VieDub AI - Stremio Thuyết Minh Tiếng Việt Siêu Tốc",
             "ffmpeg": bool(find_ffmpeg()),

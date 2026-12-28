@@ -33,18 +33,16 @@ class Settings(BaseModel):
     default_voice: str = os.getenv("DEFAULT_VOICE", "vi-VN-HoaiMyNeural")
     default_duck_volume: float = float(os.getenv("DEFAULT_DUCK_VOLUME", "0.20"))
     default_voice_volume: float = float(os.getenv("DEFAULT_VOICE_VOLUME", "1.45"))
-    # Crisp, decisive speaking speed multiplier (1.18 = 18% brisker than audiobook pace, zero drag)
-    default_speech_speed: float = float(os.getenv("DEFAULT_SPEECH_SPEED", "1.18"))
+    default_speech_speed: float = float(os.getenv("DEFAULT_SPEECH_SPEED", "1.20"))
     gemini_api_key: str = os.getenv("GEMINI_API_KEY", "")
     gemini_model: str = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
     max_tts_concurrency: int = int(os.getenv("MAX_TTS_CONCURRENCY", "2"))
-    max_cue_speed: float = float(os.getenv("MAX_CUE_SPEED", "1.52"))
+    max_cue_speed: float = float(os.getenv("MAX_CUE_SPEED", "1.55"))
     enable_stream_ffprobe: bool = os.getenv("ENABLE_STREAM_FFPROBE", "0") == "1"
 
 
 settings = Settings()
 
-# Backward-compatible IDs + all 5 studio Vietnamese neural voices (Piper v3 VITS+BigVGAN)
 VOICE_OPTIONS = {
     "vi-VN-HoaiMyNeural": "Nữ Miền Bắc — Minh Anh (Dứt khoát, chuẩn thuyết minh phim)",
     "vi-VN-NamMinhNeural": "Nam Miền Bắc — Quang Huy (Trầm ấm, rõ ràng, dứt khoát)",
@@ -63,7 +61,6 @@ PIPER_SPEAKER_MAP = {
 
 
 def find_ffmpeg() -> str | None:
-    """Find system ffmpeg or bundled imageio-ffmpeg binary."""
     path = shutil.which("ffmpeg")
     if path:
         return path
@@ -79,12 +76,10 @@ def find_ffmpeg() -> str | None:
 
 
 def find_ffprobe() -> str | None:
-    """Find system ffprobe if available."""
     return shutil.which("ffprobe")
 
 
 def get_lan_ip() -> str:
-    """Return best-effort local LAN IPv4 address for LG webOS TV connection."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         sock.connect(("8.8.8.8", 80))
