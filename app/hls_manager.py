@@ -158,15 +158,44 @@ async def stop_hls_session(sid: str) -> None:
         pass
 
 
+def _is_segment_finalized(session: HlsSession, seg_idx: int) -> Path | None:
+    """
+    Atomic segment readiness check (prevents serving 0-byte/truncated files on Debian FFmpeg 5.1).
+    A segment is finalized ONLY when it is > 4 KB AND listed in `worker.m3u8` (or FFmpeg exited rc=0).
+    """
+    name = f"seg_{seg_idx:05d}.ts"
+    path = session.session_dir / name
+    try:
+        if not path.exists() or path.stat().st_size <= 4096:
+            return None
+    except OSError:
+        return None
+
+    m3u8 = session.session_dir / "worker.m3u8"
+    if m3u8.exists():
+        try:
+            if name in m3u8.read_text(encoding="utf-8", errors="ignore"):
+                return path
+        except OSError:
+            pass
+
+    if session.proc is not None and session.proc.returncode == 0:
+        return path
+    return None
+
+
 def _highest_ready_seg(session: HlsSession) -> int:
     highest = session.worker_start_seg
-    try:
-        for p in session.session_dir.glob("seg_*.ts"):
-            idx = parse_segment_index(p.name)
-            if idx is not None and idx > highest:
-                highest = idx
-    except Exception:
-        pass
+    m3u8 = session.session_dir / "worker.m3u8"
+    if m3u8.exists():
+        try:
+            txt = m3u8.read_text(encoding="utf-8", errors="ignore")
+            for m in re.findall(r"seg_(\d{5})\.ts", txt):
+                idx = int(m)
+                if idx > highest:
+                    highest = idx
+        except OSError:
+            pass
     return highest
 
 
@@ -494,9 +523,9 @@ async def get_or_seek_segment(
     if seg_idx < 0 or seg_idx >= session.total_segments:
         return None
 
-    target_path = session.session_dir / f"seg_{seg_idx:05d}.ts"
-    if target_path.exists():
-        return target_path
+    ready = _is_segment_finalized(session, seg_idx)
+    if ready is not None:
+        return ready
 
     def _is_covered() -> bool:
         return (
@@ -507,8 +536,9 @@ async def get_or_seek_segment(
 
     if not _is_covered():
         async with session.seek_lock:
-            if target_path.exists():
-                return target_path
+            ready = _is_segment_finalized(session, seg_idx)
+            if ready is not None:
+                return ready
             if not _is_covered():
                 await _start_worker_at(session, seg_idx)
 
@@ -516,12 +546,14 @@ async def get_or_seek_segment(
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
         session.last_access = time.monotonic()
-        if target_path.exists():
-            return target_path
+        ready = _is_segment_finalized(session, seg_idx)
+        if ready is not None:
+            return ready
         if session.generation != my_gen:
             return None
         if session.proc is not None and session.proc.returncode is not None:
-            return target_path if target_path.exists() else None
+            await asyncio.sleep(0.05)
+            return _is_segment_finalized(session, seg_idx)
         await asyncio.sleep(0.10)
 
-    return target_path if target_path.exists() else None
+    return _is_segment_finalized(session, seg_idx)

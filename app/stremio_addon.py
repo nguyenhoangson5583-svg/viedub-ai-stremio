@@ -76,7 +76,7 @@ async def _lifespan(app_instance: FastAPI):
         await stop_all_hls_sessions()
 
 
-app = FastAPI(title="VieDub AI v5 — Seekable VOD HLS + Direct Cloud Engine", lifespan=_lifespan)
+app = FastAPI(title="VieDub AI v5.1 — Seekable VOD HLS + Adaptive aiohttp 6-Conn Accelerator", lifespan=_lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -212,7 +212,7 @@ def _effective_cfg(raw_cfg: dict[str, Any]) -> dict[str, Any]:
 def _make_manifest(base_url: str, cfg_segment: str = "") -> dict[str, Any]:
     return {
         "id": "org.viedub.ai.thuyetminh",
-        "version": "5.0.0",
+        "version": "5.1.0",
         "name": "VieDub AI — Thuyết Minh Tiếng Việt (VOD HLS Tua Được)",
         "description": (
             "Phát chuẩn VOD HLS (.m3u8 có thanh thời lượng đầy đủ, tua mượt tới 50% hoặc bất kỳ phút nào) "
@@ -371,7 +371,9 @@ def _score_stream_for_tv(url: str, name: str, title: str, behavior: dict[str, An
     except (TypeError, ValueError):
         vsize = 0.0
 
-    if 700_000_000 <= vsize <= 4_600_000_000:
+    if 1_500_000_000 <= vsize <= 3_800_000_000:
+        score += 55
+    elif 700_000_000 <= vsize <= 4_600_000_000:
         score += 45
     elif 4_600_000_000 < vsize <= 8_500_000_000:
         score += 18
@@ -941,7 +943,7 @@ async def configure_page(request: Request, config_b64: str | None = None) -> Res
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>VieDub AI v5.0 — Seekable VOD HLS cho LG webOS</title>
+<title>VieDub AI v5.1 — Seekable VOD HLS + Adaptive 6-Conn Accelerator</title>
 <style>
   :root {{ --bg:#090d16; --card:#121a2b; --line:#22304d; --text:#eef2ff; --muted:#9fb0d0; --accent:#38bdf8; --ok:#22c55e; }}
   * {{ box-sizing:border-box; }}
@@ -971,12 +973,12 @@ async def configure_page(request: Request, config_b64: str | None = None) -> Res
 </head>
 <body>
 <div class="wrap">
-  <h1>🚀 VieDub AI v5.0 — VOD HLS Tua Mượt &amp; Direct Cloud</h1>
-  <p class="sub">Kiến trúc VOD HLS (<code>#EXT-X-PLAYLIST-TYPE:VOD</code> + <code>#EXT-X-ENDLIST</code>) có đầy đủ thanh thời lượng để tua thẳng tới 50% hoặc bất kỳ phút nào, chờ segment thông minh không còn lỗi 404 xoay vòng, kết nối trực tiếp siêu nhẹ CPU (~0% loopback overhead) trên Cloud!</p>
+  <h1>🚀 VieDub AI v5.1 — VOD HLS Tua Mượt &amp; Adaptive 6-Conn Accelerator</h1>
+  <p class="sub">Kiến trúc VOD HLS (<code>#EXT-X-PLAYLIST-TYPE:VOD</code> + <code>#EXT-X-ENDLIST</code>) có đầy đủ thanh thời lượng để tua thẳng tới 50% hoặc bất kỳ phút nào, xác nhận segment nguyên tử (không bao giờ trả file 0 KB / lỗi 404 xoay vòng), kết hợp bộ tăng tốc <code>aiohttp</code> 6 luồng C thích ứng!</p>
   <div class="badges">
     <span class="badge ok">FFmpeg VOD HLS: {'Sẵn sàng' if ffmpeg_ok else 'Chưa cài'}</span>
     <span class="badge ok">Tua phim toàn thời lượng (0%–100%)</span>
-    <span class="badge ok">Direct Cloud / {'Range Accel ON' if settings.use_range_accel else 'Zero-Loopback'}</span>
+    <span class="badge ok">Adaptive 6-Conn aiohttp {'ON' if settings.use_range_accel else 'OFF'}</span>
     <span class="badge">Keep-Alive: {base_url}/healthz</span>
   </div>
 
@@ -1020,7 +1022,7 @@ async def configure_page(request: Request, config_b64: str | None = None) -> Res
     <div class="card">
       <h2>📺 Cách xem mượt trên LG webOS &amp; mọi thiết bị</h2>
       <ol class="steps">
-        <li>Link addon cũ bạn đã cài <b>tự động chạy v5.0 VOD HLS</b> — chỉ cần thoát phim ra vào lại để nhận thanh tua đầy đủ!</li>
+        <li>Link addon cũ bạn đã cài <b>tự động chạy v5.1 VOD HLS</b> — chỉ cần thoát phim ra vào lại để nhận thanh tua đầy đủ và tăng tốc 6 luồng!</li>
         <li>Ưu tiên bấm dòng đầu tiên có nhãn <b>🎙️ VieDub AI ⚡ VOD Turbo</b> (~1.5–4.5GB 1080p để chạy mượt và tua nhanh nhất).</li>
         <li>Dán <code>{base_url}/healthz</code> vào UptimeRobot / cron-job.org (5 phút/lần) để server không ngủ sau 15 phút nghỉ.</li>
       </ol>
@@ -1204,8 +1206,8 @@ async def api_status(request: Request) -> Response:
     return JSONResponse(
         {
             "ok": True,
-            "version": "5.0.0",
-            "engine": "vod-hls-seekable-direct",
+            "version": "5.1.0",
+            "engine": "vod-hls-seekable-accel6",
             "use_range_accel": settings.use_range_accel,
             "max_hls_sessions": settings.max_hls_sessions,
             "hls_segment_seconds": settings.hls_segment_seconds,

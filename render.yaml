@@ -17,7 +17,7 @@ services:
       - key: MAX_TTS_CONCURRENCY
         value: "3"
       - key: USE_RANGE_ACCEL
-        value: "0"
+        value: "1"
       - key: MAX_HLS_SESSIONS
         value: "1"
       - key: HLS_SEGMENT_SECONDS
