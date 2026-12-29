@@ -76,7 +76,7 @@ async def _lifespan(app_instance: FastAPI):
         await stop_all_hls_sessions()
 
 
-app = FastAPI(title="VieDub AI v6.0 — Smooth Voice + Zero-Proxy Web Cinema (/tv) + VOD HLS", lifespan=_lifespan)
+app = FastAPI(title="VieDub AI v7.0 — Oracle Cloud 4-Core Ready + TV 720p + Fixed VI Dubbing", lifespan=_lifespan)
 
 WEB_TV_DIR = Path(__file__).resolve().parent / "web_tv"
 _DEFAULT_TV_UPSTREAMS = [
@@ -222,12 +222,12 @@ def _effective_cfg(raw_cfg: dict[str, Any]) -> dict[str, Any]:
 def _make_manifest(base_url: str, cfg_segment: str = "") -> dict[str, Any]:
     return {
         "id": "org.viedub.ai.thuyetminh",
-        "version": "6.0.0",
-        "name": "VieDub AI — Thuyết Minh Tiếng Việt (v6 Mượt & Rạp /tv)",
+        "version": "7.0.0",
+        "name": "VieDub AI — Thuyết Minh Tiếng Việt (v7 TV Siêu Nhẹ)",
         "description": (
-            "Đã sửa triệt để lỗi giọng đọc giật/đánh vần (FFmpeg atempo mượt + Azure/FPT/Edge/Google 4 tầng), "
-            "đẩy nguồn 720p/1080p nhẹ lên đầu cho LG webOS, kèm Rạp Phim Zero-Proxy trực tiếp tại /tv "
-            "(mở bằng trình duyệt TV, tua tức thì 0–100%)."
+            "Sẵn sàng chạy Oracle Cloud Always Free (4 ARM cores / 24 GB RAM) với chế độ TV Siêu Nhẹ 720p H.264+AAC "
+            "(100% mở được trên mọi TV LG webOS), sửa triệt để lỗi không phát tiếng Việt trên /tv "
+            "và tự chuyển sang HLS khi TV không mở được MKV."
         ),
         "logo": "https://raw.githubusercontent.com/Stremio/stremio-web/development/images/stremio_symbol.png",
         "resources": ["stream", "subtitles"],
@@ -291,7 +291,7 @@ def _decode_play_token(token: str) -> dict[str, Any] | None:
 
 
 def _session_id_for(token: str, payload: dict[str, Any]) -> str:
-    raw = f"{payload.get('t')}|{payload.get('i')}|{payload.get('u')}|{payload.get('v')}|{payload.get('d')}|{payload.get('s')}"
+    raw = f"{payload.get('t')}|{payload.get('i')}|{payload.get('u')}|{payload.get('v')}|{payload.get('d')}|{payload.get('s')}|{payload.get('m', 'copy')}"
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:24]
 
 
@@ -624,23 +624,40 @@ async def _handle_stream_request(
         orig_name = str(orig_s.get("name", "")).strip() or "HD"
         orig_title = str(orig_s.get("title") or orig_s.get("description") or "").strip()
         size_tag = _format_size_gb(orig_s.get("behaviorHints") or {})
-        token = _encode_play_token(
-            {
-                "t": media_type,
-                "i": video_id,
-                "u": direct_url,
-                "v": cfg["voice"],
-                "d": round(cfg["duck"], 2),
-                "w": round(cfg["voiceVol"], 2),
-                "s": round(cfg["speed"], 2),
-                "g": cfg["geminiKey"],
-                "ak": cfg["azureKey"],
-                "ar": cfg["azureRegion"],
-                "fk": cfg["fptKey"],
-            }
-        )
-        badge = " ⚡ VOD Turbo" if rank_idx < 2 and tv_score >= 150 else (" ⭐ Mượt" if tv_score >= 120 else "")
+        base_payload = {
+            "t": media_type,
+            "i": video_id,
+            "u": direct_url,
+            "v": cfg["voice"],
+            "d": round(cfg["duck"], 2),
+            "w": round(cfg["voiceVol"], 2),
+            "s": round(cfg["speed"], 2),
+            "g": cfg["geminiKey"],
+            "ak": cfg["azureKey"],
+            "ar": cfg["azureRegion"],
+            "fk": cfg["fptKey"],
+        }
         size_info = f" • {size_tag}" if size_tag else ""
+
+        # On Oracle Cloud 4-Core / Multi-Core PC: emit universal 720p H.264+AAC TV stream at top!
+        if settings.allow_tv720 and rank_idx < 3:
+            tv_token = _encode_play_token(dict(base_payload, m="tv720"))
+            ai_entries.append(
+                {
+                    "name": f"📺 TV Siêu Nhẹ 720p\n{orig_name}",
+                    "title": (
+                        f"🚀 Chuẩn H.264+AAC (100% mở được trên mọi TV LG) • Giọng {voice_label} ({int(cfg['speed']*100)}%) • Tiếng gốc {int(cfg['duck'] * 100)}%{size_info}\n"
+                        f"{orig_title}"
+                    ),
+                    "url": f"{base_url}/hls/{tv_token}/index.m3u8",
+                    "behaviorHints": {
+                        "bingeGroup": f"viedub-v7-tv720-{cfg['voice']}-{rank_idx}",
+                    },
+                }
+            )
+
+        token = _encode_play_token(dict(base_payload, m="copy"))
+        badge = " ⚡ VOD Turbo" if rank_idx < 2 and tv_score >= 150 else (" ⭐ Mượt" if tv_score >= 120 else "")
         # Seekable VOD HLS playlist URL — full movie timeline & 50% seeking on LG webOS / all devices!
         hls_url = f"{base_url}/hls/{token}/index.m3u8"
         ai_entries.append(
@@ -652,7 +669,7 @@ async def _handle_stream_request(
                 ),
                 "url": hls_url,
                 "behaviorHints": {
-                    "bingeGroup": f"viedub-v5-{cfg['voice']}-{rank_idx}",
+                    "bingeGroup": f"viedub-v7-{cfg['voice']}-{rank_idx}",
                 },
             }
         )
@@ -849,6 +866,7 @@ async def _ensure_session_from_token(
     azure_key = str(payload.get("ak") or settings.azure_speech_key).strip()
     azure_region = str(payload.get("ar") or settings.azure_speech_region).strip() or "southeastasia"
     fpt_key = str(payload.get("fk") or settings.fpt_api_key).strip()
+    video_mode = "tv720" if str(payload.get("m") or "copy") == "tv720" else "copy"
 
     sub_task = asyncio.create_task(resolve_best_subtitle(media_type, video_id))
     _, input_url, is_direct, probe = await _resolve_playable_source(request, media_type, video_id, primary_url)
@@ -878,6 +896,7 @@ async def _ensure_session_from_token(
         azure_key=azure_key,
         azure_region=azure_region,
         fpt_key=fpt_key,
+        video_mode=video_mode,
     )
 
 
@@ -971,9 +990,10 @@ async def web_tv_js(request: Request, filename: str) -> Response:
 
 @app.api_route("/api/tv/streams/{media_type}/{video_id}", methods=["GET", "HEAD"])
 async def api_tv_streams(request: Request, media_type: str, video_id: str, upstreams: str = "") -> Response:
-    """Zero-Proxy stream metadata API for /tv (returns direct CDN URLs, 0% video proxied)."""
+    """Zero-Proxy + HLS Fallback stream metadata API for /tv."""
     if request.method == "HEAD":
         return Response(status_code=200, media_type="application/json")
+    base_url = _effective_request_base(request)
     bases = _parse_upstream_urls(upstreams) if upstreams.strip() else list(_DEFAULT_TV_UPSTREAMS)
     raw_streams = await _fetch_all_upstream_streams(bases, media_type, video_id)
 
@@ -996,6 +1016,27 @@ async def api_tv_streams(request: Request, media_type: str, video_id: str, upstr
         enriched["_isDirectHttp"] = True
         enriched["_sizeTag"] = _format_size_gb(behavior)
         enriched["_score"] = _score_stream_for_tv(direct_url, name, title, behavior)
+
+        if not det.has_vietnamese_dub:
+            base_tok_payload = {
+                "t": media_type,
+                "i": video_id,
+                "u": direct_url,
+                "v": settings.default_voice,
+                "d": round(settings.default_duck_volume, 2),
+                "w": round(settings.default_voice_volume, 2),
+                "s": round(settings.default_speech_speed, 2),
+                "g": settings.gemini_api_key,
+                "ak": settings.azure_speech_key,
+                "ar": settings.azure_speech_region,
+                "fk": settings.fpt_api_key,
+            }
+            copy_tok = _encode_play_token(dict(base_tok_payload, m="copy"))
+            enriched["hlsUrl"] = f"{base_url}/hls/{copy_tok}/index.m3u8"
+            if settings.allow_tv720:
+                tv_tok = _encode_play_token(dict(base_tok_payload, m="tv720"))
+                enriched["tv720Url"] = f"{base_url}/hls/{tv_tok}/index.m3u8"
+
         if det.has_vietnamese_dub:
             native_dubs.append(enriched)
         else:
@@ -1058,7 +1099,7 @@ async def configure_page(request: Request, config_b64: str | None = None) -> Res
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>VieDub AI v6.0 — Giọng Mượt + Rạp Phim Zero-Proxy (/tv) + VOD HLS</title>
+<title>VieDub AI v7.0 — Oracle Cloud 4-Core / TV Siêu Nhẹ 720p &amp; Rạp /tv</title>
 <style>
   :root {{ --bg:#090d16; --card:#121a2b; --line:#22304d; --text:#eef2ff; --muted:#9fb0d0; --accent:#38bdf8; --ok:#22c55e; }}
   * {{ box-sizing:border-box; }}
@@ -1088,15 +1129,15 @@ async def configure_page(request: Request, config_b64: str | None = None) -> Res
 </head>
 <body>
 <div class="wrap">
-  <h1>🚀 VieDub AI v6.0 — Giọng Mượt &amp; Rạp Phim Zero-Proxy</h1>
-  <p class="sub">Đã loại bỏ hoàn toàn lỗi giọng giật/đánh vần (nâng cấp TTS 4 tầng: Azure Speech Free / FPT.AI Free / Edge / Google MP3 mượt + FFmpeg <code>atempo</code>). Đặc biệt: có sẵn <b>Rạp Phim Zero-Proxy tại <code>/tv</code></b> để mở thẳng trên trình duyệt TV LG webOS — <b>không cần cài .ipk, tua tức thì 0–100%!</b></p>
+  <h1>🚀 VieDub AI v7.0 — TV Siêu Nhẹ 720p &amp; Rạp Phim /tv</h1>
+  <p class="sub">Đã sửa triệt để lỗi chỉ nghe tiếng Anh (mở khóa audio trong cú bấm + chặn giọng Anh đọc chữ Việt) và tự chuyển sang HLS khi TV không mở được MKV. Chạy trên <b>Oracle Cloud Always Free (4 nhân ARM / 24 GB RAM)</b> sẽ mở khóa chế độ <b>TV Siêu Nhẹ 720p H.264+AAC</b> — 100% TV LG webOS mở phát mượt!</p>
   <div style="margin:12px 0 14px">
-    <a class="btn btn-primary" style="width:auto;margin-top:0;padding:12px 22px" href="/tv">📺 Mở Rạp Phim Zero-Proxy trực tiếp trên Trình duyệt TV (/tv)</a>
+    <a class="btn btn-primary" style="width:auto;margin-top:0;padding:12px 22px" href="/tv">📺 Mở Rạp Phim trên Trình duyệt TV (/tv)</a>
   </div>
   <div class="badges">
-    <span class="badge ok">FFmpeg VOD HLS: {'Sẵn sàng' if ffmpeg_ok else 'Chưa cài'}</span>
-    <span class="badge ok">Giọng mượt 4 tầng (0% buzz)</span>
-    <span class="badge ok">Adaptive 6-Conn aiohttp {'ON' if settings.use_range_accel else 'OFF'}</span>
+    <span class="badge ok">Server: {settings.cpu_cores} vCPU — {'TV Siêu Nhẹ 720p BẬT' if settings.allow_tv720 else 'Chế độ Copy (nâng Oracle để bật 720p)'}</span>
+    <span class="badge ok">Giọng Việt 4 tầng mượt</span>
+    <span class="badge ok">Tự fallback HLS cho TV LG</span>
     <span class="badge">Keep-Alive: {base_url}/healthz</span>
   </div>
 
@@ -1342,8 +1383,10 @@ async def api_status(request: Request) -> Response:
     return JSONResponse(
         {
             "ok": True,
-            "version": "6.0.0",
-            "engine": "vod-hls-v6-webcinema",
+            "version": "7.0.0",
+            "engine": "vod-hls-v7-oracle-tv720",
+            "cpu_cores": settings.cpu_cores,
+            "allow_tv720": settings.allow_tv720,
             "use_range_accel": settings.use_range_accel,
             "max_hls_sessions": settings.max_hls_sessions,
             "hls_segment_seconds": settings.hls_segment_seconds,
@@ -1353,7 +1396,7 @@ async def api_status(request: Request) -> Response:
                 "azure_configured": bool(settings.azure_speech_key),
                 "fpt_configured": bool(settings.fpt_api_key),
             },
-            "service": "VieDub AI v6.0 - Smooth 4-Tier Voice + Zero-Proxy Web Cinema (/tv) + VOD HLS",
+            "service": "VieDub AI v7.0 - Oracle Cloud 4-Core Ready + TV 720p H.264+AAC + Fixed VI Dubbing",
             "ffmpeg": bool(find_ffmpeg()),
             "ffprobe": bool(find_ffprobe()),
             "lan_ip": get_lan_ip(),

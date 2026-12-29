@@ -256,6 +256,14 @@
     return nativeDubs.concat(httpCandidates, httpCandidates.length || nativeDubs.length ? [] : torrentNotes);
   }
 
+  const VI_DIACRITICS_RE = /[ăâđêôơưĂÂĐÊÔƠƯáàảãạấầẩẫậắằẳẵặéèẻẽẹếềểễệíìỉĩịóòỏõọốồổỗộớờởỡợúùủũụứừửữựýỳỷỹỵ]/g;
+
+  function hasRealVietnamese(cues) {
+    const sample = (cues || []).slice(0, 30).map((c) => c.text || "").join(" ");
+    const matches = sample.match(VI_DIACRITICS_RE);
+    return Boolean(matches && matches.length >= 8);
+  }
+
   function isViLang(lang) {
     const l = String(lang || "").toLowerCase();
     return l === "vie" || l === "vi" || l === "vn" || l === "vietnamese" || l.startsWith("vi-");
@@ -298,7 +306,7 @@
         try {
           const raw = await fetchText(sub.url, 8000);
           const cues = window.VieDubSrt.parseSrt(raw);
-          if (cues.length >= 20 && (!bestVi || cues.length > bestVi.cues.length)) {
+          if (cues.length >= 20 && hasRealVietnamese(cues) && (!bestVi || cues.length > bestVi.cues.length)) {
             bestVi = { lang: sub.lang || "vie", isVietnamese: true, url: sub.url, cues };
           }
           if (bestVi && bestVi.cues.length >= 200) return bestVi;

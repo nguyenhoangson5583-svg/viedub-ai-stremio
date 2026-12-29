@@ -12,6 +12,10 @@
   let translatedIndices = new Set();
   let translationGen = 0;
   let hudHideTimer = null;
+  let hlsInstance = null;
+  let activeStreamObj = null;
+  let activePlayMeta = null;
+  let isBakedHlsMode = false;
 
   const $ = (id) => document.getElementById(id);
 
@@ -38,12 +42,18 @@
   const timeTotal = $("timeTotal");
   const btnPlayPause = $("btnPlayPause");
   const btnToggleSub = $("btnToggleSub");
+  const btnUnlockAudio = $("btnUnlockAudio");
 
   const engine = new DubEngine(videoPlayer, {
     onCue(text) {
       subtitleOverlay.textContent = settings.showSubtitles ? text : "";
     },
     onState(enabled, speaking) {
+      if (isBakedHlsMode) {
+        dubBadge.textContent = "🎙️ Giọng Việt đã trộn sẵn trong luồng TV";
+        dubBadge.classList.add("speaking");
+        return;
+      }
       if (!enabled) {
         dubBadge.textContent = "🔇 Thuyết Minh AI: TẮT (Tiếng gốc 100%)";
         dubBadge.classList.remove("speaking");
@@ -56,9 +66,17 @@
       }
     },
     onSeek(nowMs) {
-      if (!currentSubIsVi && currentRawCues.length) {
+      if (!isBakedHlsMode && !currentSubIsVi && currentRawCues.length) {
         prioritizeTranslateFrom(nowMs);
       }
+    },
+    onAudioBlocked() {
+      if (!isBakedHlsMode) {
+        btnUnlockAudio.classList.remove("hidden");
+      }
+    },
+    onAudioUnlocked() {
+      btnUnlockAudio.classList.add("hidden");
     },
   });
 
@@ -239,25 +257,61 @@
       }
       streamList.innerHTML = "";
       streams.slice(0, 12).forEach((s) => {
-        const btn = document.createElement("button");
-        btn.className = "stream-item focusable";
+        const box = document.createElement("div");
+        box.className = "stream-card-box";
         const tag = s._hasViDub
           ? "✅ Thuyết Minh Gốc"
+          : s.tv720Url
+          ? "📺 TV Siêu Nhẹ 720p"
           : s._isDirectHttp
           ? "⚡ Zero-Proxy + TM AI"
           : "ℹ️ Cần HTTP/Debrid";
         const sz = s._sizeTag ? ` • ${s._sizeTag}` : "";
-        btn.innerHTML = `
+        box.innerHTML = `
           <div class="stream-item-name">${tag} — ${(s.name || "Nguồn phát").replace(/\n/g, " ")}${sz}</div>
-          <div class="stream-item-desc">${s.title || s.description || ""}\n${s._dubReason || ""}</div>`;
-        btn.addEventListener("click", () => {
-          if (!s._isDirectHttp) {
-            alert("Nguồn Torrent thuần không phát trực tiếp được trên trình phát HTML5 của TV webOS. Hãy chọn dòng ⚡ Zero-Proxy + TM AI (HTTP/R2/Debrid).");
-            return;
-          }
-          startMoviePlayer(displayTitle, type, videoId, s);
-        });
-        streamList.appendChild(btn);
+          <div class="stream-item-desc">${s.title || s.description || ""}\n${s._dubReason || ""}</div>
+          <div class="stream-actions"></div>`;
+        const actions = box.querySelector(".stream-actions");
+
+        if (s.tv720Url) {
+          const b720 = document.createElement("button");
+          b720.className = "stream-act-btn primary focusable";
+          b720.textContent = "📺 TV Siêu Nhẹ 720p (Chắc chắn mở được + Giọng Việt)";
+          b720.addEventListener("click", () => {
+            engine.unlockAudio();
+            startMoviePlayer(displayTitle, type, videoId, s, "tv720");
+          });
+          actions.appendChild(b720);
+        }
+
+        if (s.hlsUrl && !s._hasViDub) {
+          const bhls = document.createElement("button");
+          bhls.className = "stream-act-btn focusable" + (!s.tv720Url ? " primary" : "");
+          bhls.textContent = "📺 Chuẩn TV HLS (Đã trộn sẵn giọng Việt)";
+          bhls.addEventListener("click", () => {
+            engine.unlockAudio();
+            startMoviePlayer(displayTitle, type, videoId, s, "hls");
+          });
+          actions.appendChild(bhls);
+        }
+
+        if (s._isDirectHttp) {
+          const bdir = document.createElement("button");
+          bdir.className = "stream-act-btn focusable" + (!s.tv720Url && !s.hlsUrl ? " primary" : "");
+          bdir.textContent = s._hasViDub ? "▶ Phát bản Thuyết Minh Gốc" : "⚡ Trực Tiếp (Zero-Proxy)";
+          bdir.addEventListener("click", () => {
+            engine.unlockAudio();
+            startMoviePlayer(displayTitle, type, videoId, s, "direct");
+          });
+          actions.appendChild(bdir);
+        } else {
+          const bnote = document.createElement("span");
+          bnote.className = "muted";
+          bnote.textContent = "Torrent thuần không mở trực tiếp trên trình duyệt TV.";
+          actions.appendChild(bnote);
+        }
+
+        streamList.appendChild(box);
       });
     } catch (e) {
       streamList.innerHTML = `<div class="muted">Lỗi gọi addon nguồn phim: ${e.message}. Kiểm tra lại URL trong ⚙ Cài đặt.</div>`;
@@ -325,15 +379,49 @@
     loadStreamsFor(type, meta.id, meta.name || meta.id);
   }
 
+  function destroyHls() {
+    if (hlsInstance) {
+      try { hlsInstance.destroy(); } catch (e) {}
+      hlsInstance = null;
+    }
+  }
+
+  function attachHlsOrDirect(url, bakedHls) {
+    destroyHls();
+    isBakedHlsMode = Boolean(bakedHls);
+    btnUnlockAudio.classList.add("hidden");
+
+    if (bakedHls && (url.indexOf(".m3u8") !== -1)) {
+      if (window.Hls && window.Hls.isSupported()) {
+        hlsInstance = new window.Hls({ maxBufferLength: 30, enableWorker: true });
+        hlsInstance.loadSource(url);
+        hlsInstance.attachMedia(videoPlayer);
+      } else if (videoPlayer.canPlayType("application/vnd.apple.mpegurl")) {
+        videoPlayer.src = url;
+      } else {
+        videoPlayer.src = url;
+      }
+      engine.loadCues([], true);
+      engine.setEnabled(false);
+      dubBadge.textContent = "🎙️ Giọng Việt đã trộn sẵn trong luồng TV";
+      dubBadge.classList.add("speaking");
+    } else {
+      videoPlayer.src = url;
+    }
+  }
+
   function openDemoPlayer() {
+    engine.unlockAudio();
     translationGen++;
     currentSubIsVi = true;
+    activeStreamObj = null;
+    activePlayMeta = null;
     currentRawCues = Stremio.DEMO_ITEM.cues.map((c) => Object.assign({}, c));
     translatedIndices.clear();
     playerView.classList.remove("hidden");
     $("playerTitle").textContent = Stremio.DEMO_ITEM.name;
     subtitleOverlay.textContent = "";
-    videoPlayer.src = Stremio.DEMO_ITEM.videoUrl;
+    attachHlsOrDirect(Stremio.DEMO_ITEM.videoUrl, false);
     engine.updateSettings(settings);
     engine.loadCues(currentRawCues, true);
     engine.setEnabled(true);
@@ -343,19 +431,39 @@
     showToast("Đã bật Demo Zero-Proxy: tự hạ tiếng gốc khi AI thuyết minh!");
   }
 
-  async function startMoviePlayer(displayTitle, type, videoId, stream) {
+  async function startMoviePlayer(displayTitle, type, videoId, stream, preferredMode) {
+    engine.unlockAudio();
     translationGen++;
     currentSubIsVi = true;
     currentRawCues = [];
     translatedIndices.clear();
+    activeStreamObj = stream;
+    activePlayMeta = { displayTitle, type, videoId };
 
     detailModal.classList.add("hidden");
     playerView.classList.remove("hidden");
     $("playerTitle").textContent = displayTitle;
     subtitleOverlay.textContent = "";
-    videoPlayer.src = stream.url;
     engine.updateSettings(settings);
     revealHud();
+
+    const mode = preferredMode || (stream.tv720Url ? "tv720" : "direct");
+
+    if (mode === "tv720" && stream.tv720Url) {
+      attachHlsOrDirect(stream.tv720Url, true);
+      videoPlayer.play().catch(() => {});
+      showToast("📺 Đang phát TV Siêu Nhẹ 720p H.264+AAC (giọng Việt đã trộn sẵn)...", 4000);
+      return;
+    }
+
+    if (mode === "hls" && stream.hlsUrl) {
+      attachHlsOrDirect(stream.hlsUrl, true);
+      videoPlayer.play().catch(() => {});
+      showToast("📺 Đang phát chuẩn TV HLS (giọng Việt đã trộn sẵn)...", 4000);
+      return;
+    }
+
+    attachHlsOrDirect(stream.url, false);
 
     if (stream._hasViDub) {
       engine.loadCues([], true);
@@ -368,7 +476,7 @@
     engine.setEnabled(settings.autoEnableAiDub);
     engine.start();
     videoPlayer.play().catch(() => {});
-    showToast("⏳ Đang tải phụ đề để tạo thuyết minh AI...", 3200);
+    showToast("⏳ Đang tải phụ đề để tạo thuyết minh tiếng Việt AI...", 3200);
 
     try {
       const sub = await Stremio.fetchBestSubtitle(settings, type, videoId);
@@ -383,9 +491,9 @@
       engine.loadCues(currentRawCues, true);
 
       if (currentSubIsVi) {
-        showToast(`🎙️ Đã bật thuyết minh AI (${currentRawCues.length} câu Việt gốc)!`, 2600);
+        showToast(`🎙️ Đã bật thuyết minh tiếng Việt (${currentRawCues.length} câu)!`, 2600);
       } else {
-        showToast(`⏳ Đang ưu tiên dịch 15 câu đầu (${currentRawCues.length} câu tổng)...`, 2600);
+        showToast(`⏳ Đang ưu tiên dịch 15 câu tiếng Việt đầu (${currentRawCues.length} câu)...`, 2600);
         prioritizeTranslateFrom((videoPlayer.currentTime || 0) * 1000);
       }
     } catch (e) {
@@ -396,6 +504,11 @@
   function exitPlayer() {
     translationGen++;
     clearTimeout(hudHideTimer);
+    destroyHls();
+    isBakedHlsMode = false;
+    activeStreamObj = null;
+    activePlayMeta = null;
+    btnUnlockAudio.classList.add("hidden");
     engine.stop();
     videoPlayer.pause();
     videoPlayer.src = "";
@@ -479,6 +592,22 @@
   }
 
   // Video & HUD events
+  videoPlayer.addEventListener("error", () => {
+    // Auto-fallback: if direct MKV/HEVC fails on LG webOS browser, switch seamlessly to TV HLS!
+    if (!isBakedHlsMode && activeStreamObj && (activeStreamObj.tv720Url || activeStreamObj.hlsUrl)) {
+      const fbUrl = activeStreamObj.tv720Url || activeStreamObj.hlsUrl;
+      showToast("📺 TV không mở được file MKV trực tiếp — tự chuyển sang chế độ TV HLS (giọng Việt trộn sẵn)...", 4500);
+      attachHlsOrDirect(fbUrl, true);
+      videoPlayer.play().catch(() => {});
+    } else if (activeStreamObj) {
+      showToast("⚠️ TV không giải mã được video này. Hãy chọn bản nhẹ 1080p/720p H.264 hoặc triển khai Oracle Cloud 720p.", 5000);
+    }
+  });
+  btnUnlockAudio.addEventListener("click", () => {
+    engine.unlockAudio();
+    btnUnlockAudio.classList.add("hidden");
+    showToast("🔊 Đã bật giọng thuyết minh Tiếng Việt AI!", 2000);
+  });
   videoPlayer.addEventListener("timeupdate", updateProgressUi);
   videoPlayer.addEventListener("loadedmetadata", updateProgressUi);
   videoPlayer.addEventListener("play", () => { updateProgressUi(); revealHud(); });

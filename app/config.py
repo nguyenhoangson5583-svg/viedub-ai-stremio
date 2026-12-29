@@ -43,6 +43,14 @@ class Settings(BaseModel):
     use_range_accel: bool = os.getenv("USE_RANGE_ACCEL", "1") == "1"
     max_hls_sessions: int = int(os.getenv("MAX_HLS_SESSIONS", "1" if os.getenv("RENDER") else "3"))
     hls_segment_seconds: int = int(os.getenv("HLS_SEGMENT_SECONDS", "6"))
+    cpu_cores: int = max(1, os.cpu_count() or 1)
+    allow_tv720: bool = (
+        os.getenv(
+            "ALLOW_TV720",
+            "0" if os.getenv("RENDER") else ("1" if (os.cpu_count() or 1) >= 2 else "0"),
+        )
+        == "1"
+    )
 
 
 settings = Settings()

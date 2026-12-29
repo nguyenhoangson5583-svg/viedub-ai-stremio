@@ -54,6 +54,7 @@ class HlsSession:
     azure_key: str = ""
     azure_region: str = "southeastasia"
     fpt_key: str = ""
+    video_mode: str = "copy"
     passthrough_audio_spec: str | None = None
     sub_task: asyncio.Task | None = None
     proc: asyncio.subprocess.Process | None = None
@@ -261,7 +262,8 @@ async def _start_worker_at(session: HlsSession, start_seg: int) -> None:
     session.last_access = time.monotonic()
 
     seek_sec = float(start_seg * session.seg_duration)
-    threads = "1" if settings.is_render else "2"
+    use_tv720 = session.video_mode == "tv720" and settings.allow_tv720
+    threads = str(min(4, max(2, settings.cpu_cores))) if use_tv720 else ("1" if settings.is_render else "2")
 
     input_opts: list[str] = []
     if session.is_direct_http:
@@ -282,11 +284,41 @@ async def _start_worker_at(session: HlsSession, start_seg: int) -> None:
     if seek_sec > 0.0:
         input_opts.extend(["-ss", f"{seek_sec:.3f}"])
 
-    video_args = ["-c:v", "copy"]
-    if session.probe.video_codec == "h264":
-        video_args.extend(["-bsf:v", "h264_mp4toannexb"])
-    elif session.probe.video_codec in {"hevc", "h265"}:
-        video_args.extend(["-bsf:v", "hevc_mp4toannexb", "-tag:v", "hvc1"])
+    if use_tv720:
+        video_args = [
+            "-vf",
+            "scale='min(1280,iw)':-2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-tune",
+            "zerolatency",
+            "-profile:v",
+            "main",
+            "-level",
+            "3.1",
+            "-pix_fmt",
+            "yuv420p",
+            "-crf",
+            "25",
+            "-maxrate",
+            "1800k",
+            "-bufsize",
+            "3600k",
+            "-g",
+            "48",
+            "-keyint_min",
+            "48",
+            "-sc_threshold",
+            "0",
+        ]
+    else:
+        video_args = ["-c:v", "copy"]
+        if session.probe.video_codec == "h264":
+            video_args.extend(["-bsf:v", "h264_mp4toannexb"])
+        elif session.probe.video_codec in {"hevc", "h265"}:
+            video_args.extend(["-bsf:v", "hevc_mp4toannexb", "-tag:v", "hvc1"])
 
     ts_args = ["-avoid_negative_ts", "make_non_negative"]
     if seek_sec > 0.0:
@@ -466,6 +498,7 @@ async def ensure_vod_session(
     azure_key: str = "",
     azure_region: str = "southeastasia",
     fpt_key: str = "",
+    video_mode: str = "copy",
 ) -> HlsSession:
     """Create or reuse a seekable VOD HLS session without blocking playlist delivery."""
     safe_sid = _sanitize_sid(sid)
@@ -511,6 +544,7 @@ async def ensure_vod_session(
         azure_key=azure_key,
         azure_region=azure_region,
         fpt_key=fpt_key,
+        video_mode="tv720" if (video_mode == "tv720" and settings.allow_tv720) else "copy",
         passthrough_audio_spec=passthrough_audio_spec,
         sub_task=sub_task,
     )

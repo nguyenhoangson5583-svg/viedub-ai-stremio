@@ -459,3 +459,46 @@ html, body {
   font-size: 16px;
   z-index: 120;
 }
+.unlock-audio-btn {
+  position: fixed;
+  top: 132px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: linear-gradient(135deg, #22c55e, #0ea5e9);
+  color: #fff;
+  border: 2px solid #fff;
+  border-radius: 999px;
+  padding: 14px 28px;
+  font-size: 20px;
+  font-weight: 800;
+  cursor: pointer;
+  z-index: 130;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.65);
+}
+.stream-card-box {
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 14px 16px;
+}
+.stream-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+.stream-act-btn {
+  background: #0f172a;
+  color: #e2e8f0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 13px;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.stream-act-btn.primary {
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  border-color: transparent;
+  color: #fff;
+}

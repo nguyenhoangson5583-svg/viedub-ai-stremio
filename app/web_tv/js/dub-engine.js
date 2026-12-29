@@ -30,9 +30,35 @@
       this.pendingFetch = new Set();
       this.cacheOrder = [];
       this.MAX_CACHE = 8;
+      this._unlocked = false;
 
       this._bindVideoEvents();
       this._initVoices();
+    }
+
+    /**
+     * Synchronously unlock `this.audioEl` inside a user click gesture so LG webOS,
+     * Safari, and Android Chrome never block Vietnamese dubbing audio with NotAllowedError!
+     */
+    unlockAudio() {
+      if (this._unlocked) return;
+      const silentWav =
+        "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+      try {
+        this.audioEl.muted = false;
+        this.audioEl.volume = 1.0;
+        this.audioEl.src = silentWav;
+        const p = this.audioEl.play();
+        if (p && typeof p.then === "function") {
+          p.then(() => {
+            this._unlocked = true;
+            try { this.audioEl.pause(); this.audioEl.currentTime = 0; } catch (e) {}
+            if (this.cb.onAudioUnlocked) this.cb.onAudioUnlocked();
+          }).catch(() => {});
+        } else {
+          this._unlocked = true;
+        }
+      } catch (e) {}
     }
 
     _initVoices() {
@@ -299,7 +325,15 @@
       };
       this.audioEl.src = src;
       this.audioEl.playbackRate = Math.max(0.95, Math.min(1.42, baseRate));
-      this.audioEl.play().catch(onFail);
+      const p = this.audioEl.play();
+      if (p && typeof p.catch === "function") {
+        p.catch((err) => {
+          if (err && err.name === "NotAllowedError" && this.cb.onAudioBlocked) {
+            this.cb.onAudioBlocked();
+          }
+          onFail();
+        });
+      }
     }
 
     _speakCue(cue) {
@@ -362,11 +396,13 @@
 
     _speakFallback(cue, baseRate, done) {
       const mode = this.settings.ttsMode || "auto";
-      if ((mode === "webspeech" || mode === "auto") && "speechSynthesis" in window && (this.speechVoice || mode === "webspeech")) {
+      // STRICT: NEVER use speechSynthesis unless a verified Vietnamese (vi-VN) voice exists!
+      // Otherwise an English TV voice reads Vietnamese text out loud in English!
+      if ((mode === "webspeech" || mode === "auto") && "speechSynthesis" in window && this.speechVoice !== null) {
         try {
           const utter = new SpeechSynthesisUtterance(cue.text);
           utter.lang = "vi-VN";
-          if (this.speechVoice) utter.voice = this.speechVoice;
+          utter.voice = this.speechVoice;
           utter.rate = Math.max(0.95, Math.min(1.42, baseRate));
           utter.volume = 1.0;
           utter.onend = done;
