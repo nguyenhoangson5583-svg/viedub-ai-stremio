@@ -78,7 +78,7 @@ async def _lifespan(app_instance: FastAPI):
         await stop_all_hls_sessions()
 
 
-app = FastAPI(title="VieDub AI v8.1 — Fast m3u8 Probe + Safe MP4 Fallback for LG webOS", lifespan=_lifespan)
+app = FastAPI(title="VieDub AI v8.2 — Smart Cloud/VN Routing + Safe MP4 Fallback", lifespan=_lifespan)
 
 WEB_TV_DIR = Path(__file__).resolve().parent / "web_tv"
 _DEFAULT_TV_UPSTREAMS = [
@@ -225,8 +225,8 @@ def _effective_cfg(raw_cfg: dict[str, Any]) -> dict[str, Any]:
 def _make_manifest(base_url: str, cfg_segment: str = "") -> dict[str, Any]:
     return {
         "id": "org.viedub.ai.thuyetminh",
-        "version": "8.1.0",
-        "name": "VieDub AI — Thuyết Minh Tiếng Việt (v8.1 Siêu Nhẹ)",
+        "version": "8.2.0",
+        "name": "VieDub AI — Thuyết Minh Tiếng Việt (v8.2)",
         "description": (
             "100% miễn phí vĩnh viễn, không cần thẻ ngân hàng, không cần bật PC: tích hợp nguồn "
             "1080p H.264+AAC siêu nhẹ (1–2 Mbps HLS, nhẹ gấp 12× MKV, 100% TV LG mở mượt), "
@@ -606,6 +606,11 @@ async def _handle_stream_request(
 
         if isinstance(direct_url, str) and direct_url.startswith(("http://", "https://")):
             if _is_blocked_stream_url(direct_url):
+                continue
+            # Render Singapore (AWS IP) is blocked by phim1280.tv, while Vietnam home IPs get 200 OK!
+            # So on Render, keep native VI dub phim1280 URLs (direct to TV!), skip Vietsub-only phim1280
+            # from server-side AI muxing so Stremio never hits a dead 502 at #0!
+            if settings.is_render and "phim1280" in direct_url.lower():
                 continue
             tv_score = _score_stream_for_tv(direct_url, name, title, behavior)
             scored_ai_candidates.append((tv_score, direct_url, s))
@@ -1424,8 +1429,8 @@ async def api_status(request: Request) -> Response:
     return JSONResponse(
         {
             "ok": True,
-            "version": "8.1.0",
-            "engine": "vod-hls-v8.1-fastm3u8",
+            "version": "8.2.0",
+            "engine": "vod-hls-v8.2-smart-route",
             "last_hls_error": get_last_hls_error(),
             "cpu_cores": settings.cpu_cores,
             "allow_tv720": settings.allow_tv720,
