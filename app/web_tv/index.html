@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+  <title>VieDub TV v2.0 — Zero-Proxy Thuyết Minh AI cho LG webOS</title>
+  <link rel="stylesheet" href="/tv/css/tv.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- Top TV Navigation Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="logo">🎙️</span>
+        <div>
+          <div class="brand-name">VieDub TV <span class="ver-tag">v2.0</span></div>
+          <div class="brand-sub">Zero-Proxy • Phát trực tiếp 4K/1080p • Tua tức thì • Thuyết minh AI</div>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-btn focusable active" data-tab="movie">Phim lẻ</button>
+        <button class="nav-btn focusable" data-tab="series">Phim bộ</button>
+        <button class="nav-btn focusable" data-tab="search">Tìm kiếm</button>
+        <button class="nav-btn focusable" id="btnDemo">▶ Demo nhanh</button>
+        <button class="nav-btn focusable" id="btnSettings">⚙ Cài đặt</button>
+      </nav>
+    </header>
+
+    <!-- Search Bar (shown when tab=search) -->
+    <section id="searchBar" class="search-bar hidden">
+      <input id="searchInput" class="focusable" type="text" placeholder="Nhập tên phim (VD: Inception, Dune, Interstellar, Avatar)..." />
+      <button id="btnDoSearch" class="btn-primary focusable">Tìm phim</button>
+    </section>
+
+    <!-- Main Catalog View -->
+    <main id="catalogView" class="main">
+      <div class="section-head">
+        <h2 id="catalogTitle">Phim nổi bật từ Stremio (Cinemeta)</h2>
+        <span id="statusPill" class="pill">Sẵn sàng • Zero-Proxy trực tiếp trên TV</span>
+      </div>
+      <div id="movieGrid" class="movie-grid"></div>
+    </main>
+
+    <!-- Detail & Stream Selector Modal -->
+    <div id="detailModal" class="modal hidden">
+      <div class="modal-card detail-card">
+        <div class="detail-left">
+          <img id="detailPoster" src="" alt="" />
+        </div>
+        <div class="detail-right">
+          <div class="detail-head">
+            <div>
+              <h2 id="detailTitle">Tên phim</h2>
+              <div id="detailMeta" class="muted"></div>
+            </div>
+            <button id="btnCloseDetail" class="btn-ghost focusable">Đóng (Back)</button>
+          </div>
+          <p id="detailDesc" class="detail-desc"></p>
+
+          <!-- Series Season / Episode Selector -->
+          <div id="seriesSelector" class="series-selector hidden">
+            <div class="series-head">
+              <span class="stream-head" style="margin:0">Chọn mùa &amp; tập</span>
+              <select id="seasonSelect" class="focusable season-select"></select>
+            </div>
+            <div id="episodeList" class="episode-list"></div>
+          </div>
+
+          <div class="stream-head">Chọn nguồn phát (Zero-Proxy — TV kéo thẳng 100% tốc độ gốc)</div>
+          <div id="streamList" class="stream-list"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Settings Modal -->
+    <div id="settingsModal" class="modal hidden">
+      <div class="modal-card settings-card">
+        <div class="detail-head">
+          <h2>⚙ Cài đặt VieDub TV v2.0</h2>
+          <button id="btnCloseSettings" class="btn-ghost focusable">Đóng</button>
+        </div>
+
+        <div class="form-grid">
+          <label class="span-2">Danh sách Addon nguồn phim (mỗi dòng 1 URL — đã điền sẵn HDHub / KR TM / AIOStreams, bạn có thể dán thêm TorBox/Real-Debrid)
+            <textarea id="cfgStreamAddons" class="focusable" rows="4" placeholder="https://hdhub...&#10;https://torrentio.strem.fun/torbox=..."></textarea>
+          </label>
+          <label>Chế độ giọng nói AI
+            <select id="cfgTtsMode" class="focusable">
+              <option value="auto">Tự động (Cloud Neural → Google TTS → Giọng TV)</option>
+              <option value="cloud">Chỉ dùng Cloud VieDub Neural TTS</option>
+              <option value="gtx">Chỉ dùng Google TTS tiếng Việt</option>
+              <option value="webspeech">Chỉ dùng giọng tích hợp TV (Web Speech API)</option>
+            </select>
+          </label>
+          <label>Giọng thuyết minh Cloud Neural
+            <select id="cfgCloudVoice" class="focusable">
+              <option value="vi-VN-HoaiMyNeural">Nữ — Hoài My (Dứt khoát, chuẩn phim)</option>
+              <option value="vi-VN-NamMinhNeural">Nam — Nam Minh (Trầm ấm, rõ ràng)</option>
+              <option value="vi-VN-HoaiMyFast">Nữ — Hoài My Nhịp Nhanh (Hành động)</option>
+              <option value="vi-VN-NamMinhFast">Nam — Nam Minh Nhịp Nhanh (Hành động)</option>
+            </select>
+          </label>
+          <label>Âm lượng tiếng gốc khi thuyết minh (%)
+            <input id="cfgDuckVol" class="focusable" type="number" min="5" max="75" />
+          </label>
+          <label>Tốc độ đọc thuyết minh (0.95 – 1.40)
+            <input id="cfgVoiceRate" class="focusable" type="number" min="0.95" max="1.4" step="0.05" />
+          </label>
+          <label>Cloud Neural TTS URL (mặc định đã trỏ sẵn Render)
+            <input id="cfgCloudTts" class="focusable" type="text" placeholder="https://viedub-ai-stremio.onrender.com/api/tts" />
+          </label>
+          <label>Gemini API Key (tuỳ chọn — dịch chuẩn điện ảnh)
+            <input id="cfgGeminiKey" class="focusable" type="password" placeholder="Để trống vẫn dịch ngữ cảnh miễn phí" />
+          </label>
+        </div>
+
+        <div class="settings-actions">
+          <button id="btnSaveSettings" class="btn-primary focusable">Lưu cài đặt</button>
+          <button id="btnResetSettings" class="btn-ghost focusable">Khôi phục mặc định</button>
+          <span id="settingsSavedMsg" class="muted"></span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Fullscreen Cinema Player -->
+    <div id="playerView" class="player hidden">
+      <video id="videoPlayer" playsinline preload="auto"></video>
+
+      <div id="playerHudTop" class="player-hud">
+        <div class="hud-left">
+          <span id="playerTitle" class="hud-title"></span>
+          <span id="dubBadge" class="dub-badge">🎙️ Thuyết Minh AI: BẬT</span>
+        </div>
+        <div class="hud-right">
+          <button id="btnToggleSub" class="hud-btn focusable">Phụ đề: BẬT</button>
+          <button id="btnToggleDub" class="hud-btn focusable">Tắt/Bật TM AI</button>
+          <button id="btnExitPlayer" class="hud-btn focusable">✖ Thoát (Back)</button>
+        </div>
+      </div>
+
+      <div id="subtitleOverlay" class="subtitle-overlay"></div>
+      <div id="playerToast" class="player-toast hidden"></div>
+
+      <!-- Bottom Instant Seek Control Bar -->
+      <div id="playerHudBottom" class="player-controls">
+        <div class="seek-row">
+          <span id="timeCurrent" class="time-label">00:00</span>
+          <div id="seekBar" class="seek-bar focusable" tabindex="0">
+            <div class="seek-track">
+              <div id="seekBuffered" class="seek-buffered"></div>
+              <div id="seekFill" class="seek-fill"></div>
+              <div id="seekThumb" class="seek-thumb"></div>
+            </div>
+          </div>
+          <span id="timeTotal" class="time-label">00:00</span>
+        </div>
+        <div class="ctrl-row">
+          <button id="btnRewind15" class="hud-btn focusable">⏪ -15s</button>
+          <button id="btnPlayPause" class="hud-btn focusable">⏯ Tạm dừng</button>
+          <button id="btnForward15" class="hud-btn focusable">⏩ +15s</button>
+          <span class="ctrl-spacer"></span>
+          <button id="btnJump25" class="hud-btn focusable">25%</button>
+          <button id="btnJump50" class="hud-btn hud-btn-accent focusable">🎯 50%</button>
+          <button id="btnJump75" class="hud-btn focusable">75%</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/tv/js/config.js"></script>
+  <script src="/tv/js/srt.js"></script>
+  <script src="/tv/js/stremio.js"></script>
+  <script src="/tv/js/dub-engine.js"></script>
+  <script src="/tv/js/app.js"></script>
+</body>
+</html>

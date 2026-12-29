@@ -80,9 +80,9 @@ async def _run_probe(video_url: str, timeout_sec: float = 8.0, seekable_zero: bo
         *seek_args,
         *ua_args,
         "-analyzeduration",
-        "1200000",
+        "450000",
         "-probesize",
-        "1200000",
+        "450000",
         "-i",
         video_url,
     ]

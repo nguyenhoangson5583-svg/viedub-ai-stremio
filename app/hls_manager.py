@@ -51,6 +51,9 @@ class HlsSession:
     voice_volume: float
     speech_speed: float
     gemini_key: str
+    azure_key: str = ""
+    azure_region: str = "southeastasia"
+    fpt_key: str = ""
     passthrough_audio_spec: str | None = None
     sub_task: asyncio.Task | None = None
     proc: asyncio.subprocess.Process | None = None
@@ -379,6 +382,9 @@ async def _start_worker_at(session: HlsSession, start_seg: int) -> None:
             gemini_api_key=session.gemini_key or None,
             speech_speed=session.speech_speed,
             start_offset_ms=int(seek_sec * 1000),
+            azure_key=session.azure_key or None,
+            azure_region=session.azure_region or None,
+            fpt_key=session.fpt_key or None,
         )
 
         async def _feed_pcm() -> None:
@@ -457,6 +463,9 @@ async def ensure_vod_session(
     sub_task: asyncio.Task | None = None,
     passthrough_audio_spec: str | None = None,
     start_seg: int = 0,
+    azure_key: str = "",
+    azure_region: str = "southeastasia",
+    fpt_key: str = "",
 ) -> HlsSession:
     """Create or reuse a seekable VOD HLS session without blocking playlist delivery."""
     safe_sid = _sanitize_sid(sid)
@@ -499,6 +508,9 @@ async def ensure_vod_session(
         voice_volume=voice_volume,
         speech_speed=speech_speed,
         gemini_key=gemini_key,
+        azure_key=azure_key,
+        azure_region=azure_region,
+        fpt_key=fpt_key,
         passthrough_audio_spec=passthrough_audio_spec,
         sub_task=sub_task,
     )

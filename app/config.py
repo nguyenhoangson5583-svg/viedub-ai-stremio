@@ -33,6 +33,9 @@ class Settings(BaseModel):
     default_speech_speed: float = float(os.getenv("DEFAULT_SPEECH_SPEED", "1.22"))
     gemini_api_key: str = os.getenv("GEMINI_API_KEY", "")
     gemini_model: str = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
+    azure_speech_key: str = os.getenv("AZURE_SPEECH_KEY", "")
+    azure_speech_region: str = os.getenv("AZURE_SPEECH_REGION", "southeastasia")
+    fpt_api_key: str = os.getenv("FPT_API_KEY", "")
     max_tts_concurrency: int = int(os.getenv("MAX_TTS_CONCURRENCY", "2"))
     max_cue_speed: float = float(os.getenv("MAX_CUE_SPEED", "1.55"))
     enable_stream_ffprobe: bool = os.getenv("ENABLE_STREAM_FFPROBE", "0") == "1"

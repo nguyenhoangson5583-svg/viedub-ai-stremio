@@ -76,7 +76,14 @@ async def _lifespan(app_instance: FastAPI):
         await stop_all_hls_sessions()
 
 
-app = FastAPI(title="VieDub AI v5.1 — Seekable VOD HLS + Adaptive aiohttp 6-Conn Accelerator", lifespan=_lifespan)
+app = FastAPI(title="VieDub AI v6.0 — Smooth Voice + Zero-Proxy Web Cinema (/tv) + VOD HLS", lifespan=_lifespan)
+
+WEB_TV_DIR = Path(__file__).resolve().parent / "web_tv"
+_DEFAULT_TV_UPSTREAMS = [
+    "https://hdhub.thevolecitor.qzz.io/eyJ0b3Jib3giOiJ1bnNldCIsInF1YWxpdGllcyI6IjIxNjBwLDEwODBwIiwic29ydCI6ImRlc2MiLCJjYXRhbG9ncyI6IiJ9",
+    "https://kr-thuyetminh-nuvio-addon.onrender.com",
+    "https://aiostreams.stremio.ru/stremio/e2015721-78af-475b-b579-333e6a2934f8/eyJpIjoiTytPa1o2cktLbVljN0FnZllFVy83dz09IiwiZSI6IjgzM2gxNkdlVFdILy9VNXBLaEtvMFo0NzR4b0dRSEUxRDBwR3dGTmwxTGc9IiwidCI6ImEifQ",
+]
 
 app.add_middleware(
     CORSMiddleware,
@@ -206,18 +213,21 @@ def _effective_cfg(raw_cfg: dict[str, Any]) -> dict[str, Any]:
         "upstream": "\n".join(upstreams),
         "upstreams": upstreams,
         "geminiKey": str(raw_cfg.get("geminiKey") or settings.gemini_api_key).strip(),
+        "azureKey": str(raw_cfg.get("azureKey") or settings.azure_speech_key).strip(),
+        "azureRegion": str(raw_cfg.get("azureRegion") or settings.azure_speech_region).strip() or "southeastasia",
+        "fptKey": str(raw_cfg.get("fptKey") or settings.fpt_api_key).strip(),
     }
 
 
 def _make_manifest(base_url: str, cfg_segment: str = "") -> dict[str, Any]:
     return {
         "id": "org.viedub.ai.thuyetminh",
-        "version": "5.1.0",
-        "name": "VieDub AI — Thuyết Minh Tiếng Việt (VOD HLS Tua Được)",
+        "version": "6.0.0",
+        "name": "VieDub AI — Thuyết Minh Tiếng Việt (v6 Mượt & Rạp /tv)",
         "description": (
-            "Phát chuẩn VOD HLS (.m3u8 có thanh thời lượng đầy đủ, tua mượt tới 50% hoặc bất kỳ phút nào) "
-            "tương thích LG webOS, điện thoại và máy tính; kết nối trực tiếp siêu nhẹ CPU, "
-            "không lỗi 404 xoay vòng, giọng thuyết minh tiếng Việt dứt khoát tự nhiên."
+            "Đã sửa triệt để lỗi giọng đọc giật/đánh vần (FFmpeg atempo mượt + Azure/FPT/Edge/Google 4 tầng), "
+            "đẩy nguồn 720p/1080p nhẹ lên đầu cho LG webOS, kèm Rạp Phim Zero-Proxy trực tiếp tại /tv "
+            "(mở bằng trình duyệt TV, tua tức thì 0–100%)."
         ),
         "logo": "https://raw.githubusercontent.com/Stremio/stremio-web/development/images/stremio_symbol.png",
         "resources": ["stream", "subtitles"],
@@ -362,25 +372,25 @@ def _score_stream_for_tv(url: str, name: str, title: str, behavior: dict[str, An
         score -= 5
 
     if any(k in meta for k in ("x264", "h264", "h.264", "avc")):
-        score += 32
+        score += 40
     elif any(k in meta for k in ("x265", "h265", "h.265", "hevc")):
-        score += 14
+        score += 12
 
     try:
         vsize = float(behavior.get("videoSize") or 0)
     except (TypeError, ValueError):
         vsize = 0.0
 
-    if 1_500_000_000 <= vsize <= 3_800_000_000:
-        score += 55
-    elif 700_000_000 <= vsize <= 4_600_000_000:
+    if 600_000_000 <= vsize <= 2_600_000_000:
+        score += 75
+    elif 2_600_000_000 < vsize <= 4_500_000_000:
         score += 45
-    elif 4_600_000_000 < vsize <= 8_500_000_000:
-        score += 18
-    elif 8_500_000_000 < vsize <= 15_000_000_000:
-        score -= 15
-    elif vsize > 15_000_000_000 or "remux" in meta:
-        score -= 65
+    elif 4_500_000_000 < vsize <= 8_500_000_000:
+        score += 15
+    elif 8_500_000_000 < vsize <= 12_000_000_000:
+        score -= 10
+    elif vsize > 12_000_000_000 or "remux" in meta:
+        score -= 40
 
     return score
 
@@ -519,19 +529,21 @@ async def _prewarm_movie_everything(
         _PREWARMED_MOVIES.clear()
     _PREWARMED_MOVIES.add(key)
 
-    async def _warm_top_video() -> None:
+    async def _warm_top_videos() -> None:
         if not top_urls:
             return
-        url = top_urls[0]
-        if settings.use_range_accel:
-            aid = register_accel_url(url)
-            target = get_accel_target(aid)
-            if target:
-                await probe_accel_target(target)
-            probe_url = f"http://127.0.0.1:{port}/internal/accel/{aid}"
-        else:
-            probe_url = url
-        await inspect_source_media(probe_url, timeout_sec=8.0, cache_key=url)
+        async def _probe_one(url: str) -> None:
+            if settings.use_range_accel:
+                aid = register_accel_url(url)
+                target = get_accel_target(aid)
+                if target:
+                    await probe_accel_target(target)
+                probe_url = f"http://127.0.0.1:{port}/internal/accel/{aid}"
+            else:
+                probe_url = url
+            await inspect_source_media(probe_url, timeout_sec=7.0, cache_key=url)
+
+        await asyncio.gather(*(_probe_one(u) for u in top_urls[:2]), return_exceptions=True)
 
     async def _warm_subs() -> None:
         sub = await resolve_best_subtitle(media_type, video_id)
@@ -540,7 +552,7 @@ async def _prewarm_movie_everything(
         opening = sub.cues[:14]
         await translate_text_batch([c.text for c in opening], gemini_api_key=gemini_key or None)
 
-    await asyncio.gather(_warm_top_video(), _warm_subs(), return_exceptions=True)
+    await asyncio.gather(_warm_top_videos(), _warm_subs(), return_exceptions=True)
 
 
 async def _handle_stream_request(
@@ -622,6 +634,9 @@ async def _handle_stream_request(
                 "w": round(cfg["voiceVol"], 2),
                 "s": round(cfg["speed"], 2),
                 "g": cfg["geminiKey"],
+                "ak": cfg["azureKey"],
+                "ar": cfg["azureRegion"],
+                "fk": cfg["fptKey"],
             }
         )
         badge = " ⚡ VOD Turbo" if rank_idx < 2 and tv_score >= 150 else (" ⭐ Mượt" if tv_score >= 120 else "")
@@ -831,6 +846,9 @@ async def _ensure_session_from_token(
     voice_vol = float(payload.get("w", settings.default_voice_volume))
     speech_speed = float(payload.get("s", settings.default_speech_speed))
     gemini_key = str(payload.get("g") or settings.gemini_api_key).strip()
+    azure_key = str(payload.get("ak") or settings.azure_speech_key).strip()
+    azure_region = str(payload.get("ar") or settings.azure_speech_region).strip() or "southeastasia"
+    fpt_key = str(payload.get("fk") or settings.fpt_api_key).strip()
 
     sub_task = asyncio.create_task(resolve_best_subtitle(media_type, video_id))
     _, input_url, is_direct, probe = await _resolve_playable_source(request, media_type, video_id, primary_url)
@@ -857,6 +875,9 @@ async def _ensure_session_from_token(
         sub_task=sub_task,
         passthrough_audio_spec=passthrough_spec,
         start_seg=start_seg,
+        azure_key=azure_key,
+        azure_region=azure_region,
+        fpt_key=fpt_key,
     )
 
 
@@ -916,6 +937,100 @@ async def hls_segment(request: Request, token: str, segment_name: str) -> Respon
 
 
 # ---------------------------------------------------------------------------
+# Hosted Zero-Proxy Web Cinema Routes (/tv + /api/tv/*) — No .ipk required!
+# ---------------------------------------------------------------------------
+
+@app.api_route("/tv", methods=["GET", "HEAD"])
+@app.api_route("/tv/", methods=["GET", "HEAD"])
+async def web_tv_index(request: Request) -> Response:
+    index_path = WEB_TV_DIR / "index.html"
+    if not index_path.exists():
+        raise HTTPException(status_code=404, detail="Web TV UI chưa sẵn sàng.")
+    if request.method == "HEAD":
+        return Response(status_code=200, media_type="text/html; charset=utf-8")
+    return FileResponse(index_path, media_type="text/html; charset=utf-8", headers={"Cache-Control": "no-cache"})
+
+
+@app.api_route("/tv/css/{filename}", methods=["GET", "HEAD"])
+async def web_tv_css(request: Request, filename: str) -> Response:
+    safe = Path(filename).name
+    p = WEB_TV_DIR / "css" / safe
+    if not p.exists() or not safe.endswith(".css"):
+        raise HTTPException(status_code=404, detail="Not found")
+    return FileResponse(p, media_type="text/css; charset=utf-8", headers={"Cache-Control": "public, max-age=300"})
+
+
+@app.api_route("/tv/js/{filename}", methods=["GET", "HEAD"])
+async def web_tv_js(request: Request, filename: str) -> Response:
+    safe = Path(filename).name
+    p = WEB_TV_DIR / "js" / safe
+    if not p.exists() or not safe.endswith(".js"):
+        raise HTTPException(status_code=404, detail="Not found")
+    return FileResponse(p, media_type="application/javascript; charset=utf-8", headers={"Cache-Control": "public, max-age=300"})
+
+
+@app.api_route("/api/tv/streams/{media_type}/{video_id}", methods=["GET", "HEAD"])
+async def api_tv_streams(request: Request, media_type: str, video_id: str, upstreams: str = "") -> Response:
+    """Zero-Proxy stream metadata API for /tv (returns direct CDN URLs, 0% video proxied)."""
+    if request.method == "HEAD":
+        return Response(status_code=200, media_type="application/json")
+    bases = _parse_upstream_urls(upstreams) if upstreams.strip() else list(_DEFAULT_TV_UPSTREAMS)
+    raw_streams = await _fetch_all_upstream_streams(bases, media_type, video_id)
+
+    native_dubs: list[dict[str, Any]] = []
+    http_candidates: list[dict[str, Any]] = []
+    for s in raw_streams:
+        name = str(s.get("name", "")).strip()
+        title = str(s.get("title") or s.get("description") or "").strip()
+        behavior = s.get("behaviorHints") or {}
+        filename = str(behavior.get("filename") or behavior.get("fileName") or "")
+        direct_url = s.get("url")
+        if not (isinstance(direct_url, str) and direct_url.startswith(("http://", "https://"))):
+            continue
+        if _is_blocked_stream_url(direct_url):
+            continue
+        det = detect_dub_from_metadata(title=title, name=name, filename=filename)
+        enriched = dict(s)
+        enriched["_hasViDub"] = det.has_vietnamese_dub
+        enriched["_dubReason"] = det.reason
+        enriched["_isDirectHttp"] = True
+        enriched["_sizeTag"] = _format_size_gb(behavior)
+        enriched["_score"] = _score_stream_for_tv(direct_url, name, title, behavior)
+        if det.has_vietnamese_dub:
+            native_dubs.append(enriched)
+        else:
+            http_candidates.append(enriched)
+
+    http_candidates.sort(key=lambda item: item["_score"], reverse=True)
+    return JSONResponse({"streams": native_dubs[:6] + http_candidates[:12]})
+
+
+@app.api_route("/api/tv/subs/{media_type}/{video_id}", methods=["GET", "HEAD"])
+async def api_tv_subs(request: Request, media_type: str, video_id: str) -> Response:
+    """Server-parsed & Vietnamese-translated subtitle cues JSON for /tv (0 CORS issues!)."""
+    if request.method == "HEAD":
+        return Response(status_code=200, media_type="application/json")
+    sub = await resolve_best_subtitle(media_type, video_id)
+    if not sub or not sub.cues:
+        raise HTTPException(status_code=404, detail="Không tìm thấy phụ đề.")
+    cues = sub.cues
+    if not sub.is_vietnamese:
+        cues = await translate_cues_to_vietnamese(cues, cache_key=f"{media_type}:{video_id}:{sub.source_url}")
+    payload_cues = [
+        {"id": idx + 1, "startMs": c.start_ms, "endMs": c.end_ms, "text": c.text}
+        for idx, c in enumerate(cues)
+    ]
+    return JSONResponse(
+        {
+            "isVietnamese": True,
+            "count": len(payload_cues),
+            "cues": payload_cues,
+        },
+        headers={"Cache-Control": "public, max-age=1800"},
+    )
+
+
+# ---------------------------------------------------------------------------
 # Public Stremio Addon Routes
 # ---------------------------------------------------------------------------
 
@@ -943,7 +1058,7 @@ async def configure_page(request: Request, config_b64: str | None = None) -> Res
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>VieDub AI v5.1 — Seekable VOD HLS + Adaptive 6-Conn Accelerator</title>
+<title>VieDub AI v6.0 — Giọng Mượt + Rạp Phim Zero-Proxy (/tv) + VOD HLS</title>
 <style>
   :root {{ --bg:#090d16; --card:#121a2b; --line:#22304d; --text:#eef2ff; --muted:#9fb0d0; --accent:#38bdf8; --ok:#22c55e; }}
   * {{ box-sizing:border-box; }}
@@ -973,11 +1088,14 @@ async def configure_page(request: Request, config_b64: str | None = None) -> Res
 </head>
 <body>
 <div class="wrap">
-  <h1>🚀 VieDub AI v5.1 — VOD HLS Tua Mượt &amp; Adaptive 6-Conn Accelerator</h1>
-  <p class="sub">Kiến trúc VOD HLS (<code>#EXT-X-PLAYLIST-TYPE:VOD</code> + <code>#EXT-X-ENDLIST</code>) có đầy đủ thanh thời lượng để tua thẳng tới 50% hoặc bất kỳ phút nào, xác nhận segment nguyên tử (không bao giờ trả file 0 KB / lỗi 404 xoay vòng), kết hợp bộ tăng tốc <code>aiohttp</code> 6 luồng C thích ứng!</p>
+  <h1>🚀 VieDub AI v6.0 — Giọng Mượt &amp; Rạp Phim Zero-Proxy</h1>
+  <p class="sub">Đã loại bỏ hoàn toàn lỗi giọng giật/đánh vần (nâng cấp TTS 4 tầng: Azure Speech Free / FPT.AI Free / Edge / Google MP3 mượt + FFmpeg <code>atempo</code>). Đặc biệt: có sẵn <b>Rạp Phim Zero-Proxy tại <code>/tv</code></b> để mở thẳng trên trình duyệt TV LG webOS — <b>không cần cài .ipk, tua tức thì 0–100%!</b></p>
+  <div style="margin:12px 0 14px">
+    <a class="btn btn-primary" style="width:auto;margin-top:0;padding:12px 22px" href="/tv">📺 Mở Rạp Phim Zero-Proxy trực tiếp trên Trình duyệt TV (/tv)</a>
+  </div>
   <div class="badges">
     <span class="badge ok">FFmpeg VOD HLS: {'Sẵn sàng' if ffmpeg_ok else 'Chưa cài'}</span>
-    <span class="badge ok">Tua phim toàn thời lượng (0%–100%)</span>
+    <span class="badge ok">Giọng mượt 4 tầng (0% buzz)</span>
     <span class="badge ok">Adaptive 6-Conn aiohttp {'ON' if settings.use_range_accel else 'OFF'}</span>
     <span class="badge">Keep-Alive: {base_url}/healthz</span>
   </div>
@@ -1008,6 +1126,15 @@ async def configure_page(request: Request, config_b64: str | None = None) -> Res
 
       <label for="geminiKey">Gemini API Key (tuỳ chọn — để dịch chuẩn điện ảnh)</label>
       <input id="geminiKey" type="password" value="{cfg['geminiKey']}" placeholder="Để trống vẫn dịch ngữ cảnh miễn phí" />
+
+      <label for="azureKey">Azure Speech Key (tuỳ chọn — miễn phí 500k ký tự/tháng, giọng Hoài My/Nam Minh phòng thu!)</label>
+      <div style="display:grid;grid-template-columns:1.6fr 1fr;gap:8px">
+        <input id="azureKey" type="password" value="{cfg['azureKey']}" placeholder="Dán Key Azure Speech F0" />
+        <input id="azureRegion" type="text" value="{cfg['azureRegion']}" placeholder="southeastasia" />
+      </div>
+
+      <label for="fptKey">FPT.AI TTS Key (tuỳ chọn — miễn phí 100k ký tự/tháng, giọng Ban Mai/Lê Minh)</label>
+      <input id="fptKey" type="password" value="{cfg['fptKey']}" placeholder="Dán API Key FPT.AI" />
 
       <button class="btn btn-primary" onclick="buildInstallLink()">Tạo link cài vào Stremio &amp; đồng bộ webOS</button>
       <div id="installArea" style="display:none">
@@ -1045,6 +1172,9 @@ function buildInstallLink() {{
     voiceVol: Math.max(0.7, Math.min(2.3, Number(document.getElementById('voiceVol').value || 145) / 100)),
     upstream: document.getElementById('upstream').value.trim(),
     geminiKey: document.getElementById('geminiKey').value.trim(),
+    azureKey: document.getElementById('azureKey').value.trim(),
+    azureRegion: document.getElementById('azureRegion').value.trim() || 'southeastasia',
+    fptKey: document.getElementById('fptKey').value.trim(),
   }};
   const b64 = btoa(unescape(encodeURIComponent(JSON.stringify(cfg)))).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,'');
   const url = `${{BASE_URL}}/${{b64}}/manifest.json`;
@@ -1166,6 +1296,9 @@ async def play_dubbed_stream(request: Request, token: str) -> Response:
     voice_vol = float(payload.get("w", settings.default_voice_volume))
     speech_speed = float(payload.get("s", settings.default_speech_speed))
     gemini_key = str(payload.get("g") or settings.gemini_api_key).strip()
+    azure_key = str(payload.get("ak") or settings.azure_speech_key).strip()
+    azure_region = str(payload.get("ar") or settings.azure_speech_region).strip() or "southeastasia"
+    fpt_key = str(payload.get("fk") or settings.fpt_api_key).strip()
 
     sub_task = asyncio.create_task(resolve_best_subtitle(media_type, video_id))
     _, input_url, _, probe = await _resolve_playable_source(request, media_type, video_id, primary_url)
@@ -1185,6 +1318,9 @@ async def play_dubbed_stream(request: Request, token: str) -> Response:
         voice=voice,
         gemini_api_key=gemini_key or None,
         speech_speed=speech_speed,
+        azure_key=azure_key or None,
+        azure_region=azure_region or None,
+        fpt_key=fpt_key or None,
     )
     return StreamingResponse(
         stream_dubbed_video_realtime(
@@ -1206,13 +1342,18 @@ async def api_status(request: Request) -> Response:
     return JSONResponse(
         {
             "ok": True,
-            "version": "5.1.0",
-            "engine": "vod-hls-seekable-accel6",
+            "version": "6.0.0",
+            "engine": "vod-hls-v6-webcinema",
             "use_range_accel": settings.use_range_accel,
             "max_hls_sessions": settings.max_hls_sessions,
             "hls_segment_seconds": settings.hls_segment_seconds,
             "active_hls_sessions": len(HLS_SESSIONS),
-            "service": "VieDub AI - Seekable VOD HLS + Direct Cloud Engine",
+            "web_tv_enabled": (WEB_TV_DIR / "index.html").exists(),
+            "studio_tts": {
+                "azure_configured": bool(settings.azure_speech_key),
+                "fpt_configured": bool(settings.fpt_api_key),
+            },
+            "service": "VieDub AI v6.0 - Smooth 4-Tier Voice + Zero-Proxy Web Cinema (/tv) + VOD HLS",
             "ffmpeg": bool(find_ffmpeg()),
             "ffprobe": bool(find_ffprobe()),
             "lan_ip": get_lan_ip(),
@@ -1260,7 +1401,14 @@ async def api_serve_demo(request: Request, filename: str) -> Response:
 
 
 @app.api_route("/api/tts", methods=["GET", "HEAD"])
-async def api_tts(request: Request, text: str = "Xin chào", voice: str = settings.default_voice) -> Response:
+async def api_tts(
+    request: Request,
+    text: str = "Xin chào",
+    voice: str = settings.default_voice,
+    azure_key: str = "",
+    azure_region: str = "",
+    fpt_key: str = "",
+) -> Response:
     if request.method == "HEAD":
         return Response(status_code=200, media_type="audio/mpeg")
     cleaned = text.strip()
@@ -1270,7 +1418,13 @@ async def api_tts(request: Request, text: str = "Xin chào", voice: str = settin
         cleaned = cleaned[:400]
     if voice not in VOICE_OPTIONS:
         voice = settings.default_voice
-    audio_path, _ = await synthesize_cue_mp3(cleaned, voice)
+    audio_path, _ = await synthesize_cue_mp3(
+        cleaned,
+        voice,
+        azure_key=azure_key or None,
+        azure_region=azure_region or None,
+        fpt_key=fpt_key or None,
+    )
     media = "audio/wav" if audio_path.suffix == ".wav" else "audio/mpeg"
     return FileResponse(
         audio_path,
