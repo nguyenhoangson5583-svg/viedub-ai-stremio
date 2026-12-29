@@ -40,6 +40,7 @@ from app.hls_manager import (
     HlsSession,
     build_vod_playlist,
     ensure_vod_session,
+    get_last_hls_error,
     get_or_seek_segment,
     parse_segment_index,
     start_hls_reaper,
@@ -77,7 +78,7 @@ async def _lifespan(app_instance: FastAPI):
         await stop_all_hls_sessions()
 
 
-app = FastAPI(title="VieDub AI v8.0 — Free Forever Lightweight 1080p HLS + Zero-Proxy /tv", lifespan=_lifespan)
+app = FastAPI(title="VieDub AI v8.1 — Fast m3u8 Probe + Safe MP4 Fallback for LG webOS", lifespan=_lifespan)
 
 WEB_TV_DIR = Path(__file__).resolve().parent / "web_tv"
 _DEFAULT_TV_UPSTREAMS = [
@@ -224,8 +225,8 @@ def _effective_cfg(raw_cfg: dict[str, Any]) -> dict[str, Any]:
 def _make_manifest(base_url: str, cfg_segment: str = "") -> dict[str, Any]:
     return {
         "id": "org.viedub.ai.thuyetminh",
-        "version": "8.0.0",
-        "name": "VieDub AI — Thuyết Minh Tiếng Việt (v8 Siêu Nhẹ 1080p)",
+        "version": "8.1.0",
+        "name": "VieDub AI — Thuyết Minh Tiếng Việt (v8.1 Siêu Nhẹ)",
         "description": (
             "100% miễn phí vĩnh viễn, không cần thẻ ngân hàng, không cần bật PC: tích hợp nguồn "
             "1080p H.264+AAC siêu nhẹ (1–2 Mbps HLS, nhẹ gấp 12× MKV, 100% TV LG mở mượt), "
@@ -683,10 +684,27 @@ async def _handle_stream_request(
                 ),
                 "url": hls_url,
                 "behaviorHints": {
-                    "bingeGroup": f"viedub-v7-{cfg['voice']}-{rank_idx}",
+                    "bingeGroup": f"viedub-v81-{cfg['voice']}-{rank_idx}",
                 },
             }
         )
+        # Progressive MP4 fallback right below #1 for strict LG webOS HLS parsers!
+        if rank_idx == 0:
+            mp4_url = f"{base_url}/play/{token}/viedub.mp4"
+            ai_entries.append(
+                {
+                    "name": f"📺 VieDub AI ⚡ Siêu Nhẹ MP4\n{orig_name}",
+                    "title": (
+                        f"🛡️ Chống lỗi kết nối luồng TV LG (MP4 H.264+AAC liên tục) • Giọng {voice_label} • Tiếng gốc {int(cfg['duck'] * 100)}%{size_info}\n"
+                        f"{orig_title}"
+                    ),
+                    "url": mp4_url,
+                    "behaviorHints": {
+                        "notWebReady": False,
+                        "bingeGroup": f"viedub-v81-mp4-{cfg['voice']}",
+                    },
+                }
+            )
 
     if top_prewarm_urls:
         asyncio.create_task(
@@ -746,9 +764,10 @@ async def _resolve_playable_source(
             target = get_accel_target(aid)
             if target:
                 await probe_accel_target(target)
-        probe = await inspect_source_media(input_url, timeout_sec=8.5, cache_key=url)
+        probe = await inspect_source_media(input_url, timeout_sec=6.5, cache_key=url)
         if probe.reachable:
-            return url, input_url, is_direct, probe
+            final_input = probe.resolved_url or input_url
+            return url, final_input, is_direct, probe
         return None
 
     res = await _try_one(primary_url)
@@ -766,9 +785,8 @@ async def _resolve_playable_source(
         except Exception:
             pass
 
-    for alt_url in backup_urls[:2]:
-        if alt_url in tried or _is_blocked_stream_url(alt_url):
-            continue
+    fast_backups = [u for u in backup_urls if u not in tried and "sooti.info/resolve/" not in u.lower() and not _is_blocked_stream_url(u)]
+    for alt_url in fast_backups[:1]:
         tried.add(alt_url)
         alt_res = await _try_one(alt_url)
         if alt_res is not None:
@@ -1406,8 +1424,9 @@ async def api_status(request: Request) -> Response:
     return JSONResponse(
         {
             "ok": True,
-            "version": "8.0.0",
-            "engine": "vod-hls-v8-light1080",
+            "version": "8.1.0",
+            "engine": "vod-hls-v8.1-fastm3u8",
+            "last_hls_error": get_last_hls_error(),
             "cpu_cores": settings.cpu_cores,
             "allow_tv720": settings.allow_tv720,
             "lightweight_hls_source": "kkphim-h264-1080p",

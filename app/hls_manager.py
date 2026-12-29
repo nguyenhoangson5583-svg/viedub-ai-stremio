@@ -72,6 +72,26 @@ class HlsSession:
 
 HLS_SESSIONS: dict[str, HlsSession] = {}
 _REAPER_TASK: asyncio.Task | None = None
+LAST_HLS_ERROR: str = ""
+
+
+def get_last_hls_error() -> str:
+    return LAST_HLS_ERROR
+
+
+def _record_session_error(session: HlsSession) -> None:
+    global LAST_HLS_ERROR
+    err_path = session.session_dir / "ffmpeg.log"
+    msg = f"ffmpeg rc={session.proc.returncode if session.proc else '?'}"
+    if err_path.exists():
+        try:
+            tail = err_path.read_text(encoding="utf-8", errors="ignore").strip()[-500:]
+            if tail:
+                msg = f"{msg}: {tail}"
+        except OSError:
+            pass
+    session.error = msg
+    LAST_HLS_ERROR = msg
 
 
 def _sanitize_sid(sid: str) -> str:
@@ -269,7 +289,16 @@ async def _start_worker_at(session: HlsSession, start_seg: int) -> None:
     is_hls_input = ".m3u8" in session.video_input_url.lower()
     if session.is_direct_http:
         if is_hls_input:
-            input_opts.extend(["-user_agent", _SMART_TV_UA])
+            input_opts.extend(
+                [
+                    "-user_agent",
+                    _SMART_TV_UA,
+                    "-analyzeduration",
+                    "2500000",
+                    "-probesize",
+                    "2500000",
+                ]
+            )
         else:
             input_opts.extend(
                 [
@@ -403,12 +432,16 @@ async def _start_worker_at(session: HlsSession, start_seg: int) -> None:
             "2",
             *hls_args,
         ]
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
+        err_fh = open(session.session_dir / "ffmpeg.log", "wb")
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=err_fh,
+            )
+        finally:
+            err_fh.close()
         session.proc = proc
 
         pcm_stream = stream_narration_pcm(
@@ -466,12 +499,16 @@ async def _start_worker_at(session: HlsSession, start_seg: int) -> None:
             *video_args,
             *hls_args,
         ]
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
+        err_fh = open(session.session_dir / "ffmpeg.log", "wb")
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=err_fh,
+            )
+        finally:
+            err_fh.close()
         session.proc = proc
 
 
@@ -602,6 +639,8 @@ async def get_or_seek_segment(
         if session.generation != my_gen:
             return None
         if session.proc is not None and session.proc.returncode is not None:
+            if session.proc.returncode != 0:
+                _record_session_error(session)
             await asyncio.sleep(0.05)
             return _is_segment_finalized(session, seg_idx)
         await asyncio.sleep(0.10)

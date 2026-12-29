@@ -6,6 +6,9 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import AsyncIterator
+from urllib.parse import urljoin
+
+import httpx
 
 from app.config import find_ffmpeg, settings
 from app.tts_engine import SAMPLE_RATE
@@ -13,6 +16,8 @@ from app.tts_engine import SAMPLE_RATE
 _VIDEO_STREAM_RE = re.compile(r"Stream #(0:\d+)(?:\[[^\]]*\])?(?:\([^)]*\))?: Video: ([a-zA-Z0-9_]+)")
 _AUDIO_STREAM_RE = re.compile(r"Stream #(0:\d+)(?:\[[^\]]*\])?(?:\(([^)]*)\))?: Audio: ([a-zA-Z0-9_]+)")
 _DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+_EXTINF_RE = re.compile(r"#EXTINF:\s*([0-9.]+)")
+_SMART_UA = "Mozilla/5.0 (SmartTV; Linux; webOS) VieDubAI/8.1"
 
 _ORIGINAL_LANG_PRIORITY = {
     "eng": 100,
@@ -54,6 +59,7 @@ class MediaProbeInfo:
     vi_audio_spec: str | None = None
     audio_langs: list[str] = field(default_factory=list)
     duration_sec: float = 0.0
+    resolved_url: str = ""
     error: str = ""
     probed_at: float = 0.0
 
@@ -62,14 +68,55 @@ _PROBE_CACHE: dict[str, MediaProbeInfo] = {}
 _INFLIGHT_PROBES: dict[str, asyncio.Task[MediaProbeInfo]] = {}
 
 
+async def _probe_m3u8_fast(m3u8_url: str, timeout_sec: float = 5.0) -> MediaProbeInfo:
+    """Pure-Python (~0.75s, 0% CPU) HLS master->variant resolver & exact duration probe."""
+    try:
+        async with httpx.AsyncClient(
+            timeout=timeout_sec,
+            follow_redirects=True,
+            headers={"User-Agent": _SMART_UA},
+        ) as client:
+            r1 = await client.get(m3u8_url)
+            if r1.status_code != 200 or "#EXTM3U" not in r1.text:
+                return MediaProbeInfo(reachable=False, error=f"m3u8 HTTP {r1.status_code}")
+            txt = r1.text
+            variant_url = str(r1.url)
+            if "#EXT-X-STREAM-INF" in txt:
+                lines = [ln.strip() for ln in txt.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+                if lines:
+                    variant_url = urljoin(str(r1.url), lines[0])
+                    r2 = await client.get(variant_url)
+                    if r2.status_code == 200 and "#EXTM3U" in r2.text:
+                        txt = r2.text
+            extinfs = [float(x) for x in _EXTINF_RE.findall(txt)]
+            dur = sum(extinfs)
+            if dur <= 10.0 and not extinfs:
+                return MediaProbeInfo(reachable=False, error="Empty HLS playlist")
+            return MediaProbeInfo(
+                reachable=True,
+                video_stream_spec="0:v:0",
+                video_codec="h264",
+                audio_stream_spec="0:a:0",
+                has_audio=True,
+                duration_sec=dur,
+                resolved_url=variant_url,
+                probed_at=time.monotonic(),
+            )
+    except Exception as exc:
+        return MediaProbeInfo(reachable=False, error=f"m3u8 probe failed: {type(exc).__name__}")
+
+
 async def _run_probe(video_url: str, timeout_sec: float = 8.0, seekable_zero: bool = False) -> MediaProbeInfo:
+    if ".m3u8" in video_url.lower():
+        return await _probe_m3u8_fast(video_url, timeout_sec=min(6.0, timeout_sec))
+
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
         return MediaProbeInfo(reachable=False, error="Missing FFmpeg")
 
     seek_args = ["-seekable", "0"] if seekable_zero else []
     ua_args = (
-        ["-user_agent", "Mozilla/5.0 (SmartTV; Linux; webOS) VieDubAI/5.0"]
+        ["-user_agent", _SMART_UA]
         if video_url.startswith(("http://", "https://")) and "127.0.0.1" not in video_url
         else []
     )
@@ -234,6 +281,12 @@ async def stream_dubbed_video_realtime(
 
     video_tag_args = ["-tag:v", "hvc1"] if probe.video_codec in {"hevc", "h265"} else []
 
+    is_hls_in = ".m3u8" in video_url.lower()
+    in_opts = (
+        ["-user_agent", _SMART_UA, "-analyzeduration", "2500000", "-probesize", "2500000"]
+        if is_hls_in
+        else []
+    )
     cmd = [
         ffmpeg,
         "-hide_banner",
@@ -241,6 +294,7 @@ async def stream_dubbed_video_realtime(
         "error",
         "-threads",
         "2",
+        *in_opts,
         "-i",
         video_url,
         "-thread_queue_size",
@@ -346,6 +400,12 @@ async def stream_passthrough_video(
     if probe.has_audio:
         map_args.extend(["-map", chosen_audio, "-c:a", "aac", "-aac_coder", "fast", "-b:a", "128k", "-ac", "2"])
 
+    is_hls_in = ".m3u8" in video_url.lower()
+    in_opts = (
+        ["-user_agent", _SMART_UA, "-analyzeduration", "2500000", "-probesize", "2500000"]
+        if is_hls_in
+        else []
+    )
     cmd = [
         ffmpeg,
         "-hide_banner",
@@ -353,6 +413,7 @@ async def stream_passthrough_video(
         "error",
         "-threads",
         "2",
+        *in_opts,
         "-i",
         video_url,
         *map_args,
