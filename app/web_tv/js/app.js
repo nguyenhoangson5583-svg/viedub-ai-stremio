@@ -391,22 +391,24 @@
     isBakedHlsMode = Boolean(bakedHls);
     btnUnlockAudio.classList.add("hidden");
 
-    if (bakedHls && (url.indexOf(".m3u8") !== -1)) {
+    const isM3u8 = String(url || "").toLowerCase().indexOf(".m3u8") !== -1;
+    if (isM3u8) {
       if (window.Hls && window.Hls.isSupported()) {
         hlsInstance = new window.Hls({ maxBufferLength: 30, enableWorker: true });
         hlsInstance.loadSource(url);
         hlsInstance.attachMedia(videoPlayer);
-      } else if (videoPlayer.canPlayType("application/vnd.apple.mpegurl")) {
-        videoPlayer.src = url;
       } else {
         videoPlayer.src = url;
       }
+    } else {
+      videoPlayer.src = url;
+    }
+
+    if (bakedHls) {
       engine.loadCues([], true);
       engine.setEnabled(false);
       dubBadge.textContent = "🎙️ Giọng Việt đã trộn sẵn trong luồng TV";
       dubBadge.classList.add("speaking");
-    } else {
-      videoPlayer.src = url;
     }
   }
 
@@ -447,7 +449,8 @@
     engine.updateSettings(settings);
     revealHud();
 
-    const mode = preferredMode || (stream.tv720Url ? "tv720" : "direct");
+    const isLightM3u8 = String(stream.url || "").toLowerCase().indexOf(".m3u8") !== -1;
+    const mode = preferredMode || (isLightM3u8 ? "direct" : (stream.tv720Url ? "tv720" : "direct"));
 
     if (mode === "tv720" && stream.tv720Url) {
       attachHlsOrDirect(stream.tv720Url, true);

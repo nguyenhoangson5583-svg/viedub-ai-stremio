@@ -266,21 +266,25 @@ async def _start_worker_at(session: HlsSession, start_seg: int) -> None:
     threads = str(min(4, max(2, settings.cpu_cores))) if use_tv720 else ("1" if settings.is_render else "2")
 
     input_opts: list[str] = []
+    is_hls_input = ".m3u8" in session.video_input_url.lower()
     if session.is_direct_http:
-        input_opts.extend(
-            [
-                "-user_agent",
-                _SMART_TV_UA,
-                "-reconnect",
-                "1",
-                "-reconnect_streamed",
-                "1",
-                "-reconnect_delay_max",
-                "2",
-                "-rw_timeout",
-                "15000000",
-            ]
-        )
+        if is_hls_input:
+            input_opts.extend(["-user_agent", _SMART_TV_UA])
+        else:
+            input_opts.extend(
+                [
+                    "-user_agent",
+                    _SMART_TV_UA,
+                    "-reconnect",
+                    "1",
+                    "-reconnect_streamed",
+                    "1",
+                    "-reconnect_delay_max",
+                    "2",
+                    "-rw_timeout",
+                    "15000000",
+                ]
+            )
     if seek_sec > 0.0:
         input_opts.extend(["-ss", f"{seek_sec:.3f}"])
 

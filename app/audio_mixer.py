@@ -10,8 +10,8 @@ from typing import AsyncIterator
 from app.config import find_ffmpeg, settings
 from app.tts_engine import SAMPLE_RATE
 
-_VIDEO_STREAM_RE = re.compile(r"Stream #(0:\d+)(?:\([^)]*\))?: Video: ([a-zA-Z0-9_]+)")
-_AUDIO_STREAM_RE = re.compile(r"Stream #(0:\d+)(?:\(([^)]*)\))?: Audio: ([a-zA-Z0-9_]+)")
+_VIDEO_STREAM_RE = re.compile(r"Stream #(0:\d+)(?:\[[^\]]*\])?(?:\([^)]*\))?: Video: ([a-zA-Z0-9_]+)")
+_AUDIO_STREAM_RE = re.compile(r"Stream #(0:\d+)(?:\[[^\]]*\])?(?:\(([^)]*)\))?: Audio: ([a-zA-Z0-9_]+)")
 _DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
 
 _ORIGINAL_LANG_PRIORITY = {

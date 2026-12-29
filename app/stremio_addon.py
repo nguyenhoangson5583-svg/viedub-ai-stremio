@@ -45,6 +45,7 @@ from app.hls_manager import (
     start_hls_reaper,
     stop_all_hls_sessions,
 )
+from app.kkphim_source import fetch_kkphim_streams
 from app.range_accelerator import (
     get_accel_target,
     probe_accel_target,
@@ -76,7 +77,7 @@ async def _lifespan(app_instance: FastAPI):
         await stop_all_hls_sessions()
 
 
-app = FastAPI(title="VieDub AI v7.0 — Oracle Cloud 4-Core Ready + TV 720p + Fixed VI Dubbing", lifespan=_lifespan)
+app = FastAPI(title="VieDub AI v8.0 — Free Forever Lightweight 1080p HLS + Zero-Proxy /tv", lifespan=_lifespan)
 
 WEB_TV_DIR = Path(__file__).resolve().parent / "web_tv"
 _DEFAULT_TV_UPSTREAMS = [
@@ -150,10 +151,11 @@ def _local_accel_url(direct_url: str, request: Request | None = None) -> tuple[s
 def _media_input_for(direct_url: str, request: Request | None = None) -> tuple[str, bool]:
     """
     Returns `(input_url, is_direct_http)`.
-    - On Render Singapore (`USE_RANGE_ACCEL=0`), connects FFmpeg directly to HTTPS/R2 in C/OpenSSL
-      (~0% Python CPU, avoiding double-copy loopback overhead on 0.1 vCPU).
-    - On local PC / residential ISP (`USE_RANGE_ACCEL=1`), routes through the 6-conn Range Accelerator.
+    - Always pass `.m3u8` HLS playlists directly to FFmpeg so relative segment URLs resolve properly!
+    - For single-file HTTP videos (e.g., Cloudflare R2 MKVs), use the 6-conn Range Accelerator when enabled.
     """
+    if ".m3u8" in direct_url.lower():
+        return direct_url, True
     if settings.use_range_accel:
         _, local_url = _local_accel_url(direct_url, request)
         return local_url, False
@@ -222,12 +224,12 @@ def _effective_cfg(raw_cfg: dict[str, Any]) -> dict[str, Any]:
 def _make_manifest(base_url: str, cfg_segment: str = "") -> dict[str, Any]:
     return {
         "id": "org.viedub.ai.thuyetminh",
-        "version": "7.0.0",
-        "name": "VieDub AI — Thuyết Minh Tiếng Việt (v7 TV Siêu Nhẹ)",
+        "version": "8.0.0",
+        "name": "VieDub AI — Thuyết Minh Tiếng Việt (v8 Siêu Nhẹ 1080p)",
         "description": (
-            "Sẵn sàng chạy Oracle Cloud Always Free (4 ARM cores / 24 GB RAM) với chế độ TV Siêu Nhẹ 720p H.264+AAC "
-            "(100% mở được trên mọi TV LG webOS), sửa triệt để lỗi không phát tiếng Việt trên /tv "
-            "và tự chuyển sang HLS khi TV không mở được MKV."
+            "100% miễn phí vĩnh viễn, không cần thẻ ngân hàng, không cần bật PC: tích hợp nguồn "
+            "1080p H.264+AAC siêu nhẹ (1–2 Mbps HLS, nhẹ gấp 12× MKV, 100% TV LG mở mượt), "
+            "tự ưu tiên thuyết minh gốc nếu có và tự thuyết minh tiếng Việt AI mượt nếu chưa có."
         ),
         "logo": "https://raw.githubusercontent.com/Stremio/stremio-web/development/images/stremio_symbol.png",
         "resources": ["stream", "subtitles"],
@@ -355,9 +357,12 @@ def _score_stream_for_tv(url: str, name: str, title: str, behavior: dict[str, An
 
     if "sooti.info/resolve/" in low_url:
         score += 5
+    elif ".m3u8" in low_url or "phim1280" in low_url:
+        # Lightweight 1-2 Mbps 1080p H.264+AAC HLS — 12x lighter & 100% native LG webOS compatible!
+        score += 260
     elif any(pat in low_url for pat in _FAST_CDN_PATTERNS):
         score += 120
-    elif any(ext in low_url for ext in (".mp4", ".m3u8")):
+    elif ".mp4" in low_url:
         score += 105
     elif ".mkv" in low_url:
         score += 80
@@ -533,7 +538,7 @@ async def _prewarm_movie_everything(
         if not top_urls:
             return
         async def _probe_one(url: str) -> None:
-            if settings.use_range_accel:
+            if ".m3u8" not in url.lower() and settings.use_range_accel:
                 aid = register_accel_url(url)
                 target = get_accel_target(aid)
                 if target:
@@ -563,7 +568,16 @@ async def _handle_stream_request(
 ) -> JSONResponse:
     cfg = _effective_cfg(raw_cfg)
     base_url = _effective_request_base(request)
-    upstream_streams = await _fetch_all_upstream_streams(cfg["upstreams"], media_type, video_id)
+    upstream_res, kk_res = await asyncio.gather(
+        _fetch_all_upstream_streams(cfg["upstreams"], media_type, video_id),
+        fetch_kkphim_streams(media_type, video_id),
+        return_exceptions=True,
+    )
+    upstream_streams: list[dict[str, Any]] = []
+    if isinstance(kk_res, list):
+        upstream_streams.extend(kk_res)
+    if isinstance(upstream_res, list):
+        upstream_streams.extend(upstream_res)
 
     native_dubs: list[dict[str, Any]] = []
     scored_ai_candidates: list[tuple[int, str, dict[str, Any]]] = []
@@ -995,7 +1009,16 @@ async def api_tv_streams(request: Request, media_type: str, video_id: str, upstr
         return Response(status_code=200, media_type="application/json")
     base_url = _effective_request_base(request)
     bases = _parse_upstream_urls(upstreams) if upstreams.strip() else list(_DEFAULT_TV_UPSTREAMS)
-    raw_streams = await _fetch_all_upstream_streams(bases, media_type, video_id)
+    raw_res, kk_res = await asyncio.gather(
+        _fetch_all_upstream_streams(bases, media_type, video_id),
+        fetch_kkphim_streams(media_type, video_id),
+        return_exceptions=True,
+    )
+    raw_streams: list[dict[str, Any]] = []
+    if isinstance(kk_res, list):
+        raw_streams.extend(kk_res)
+    if isinstance(raw_res, list):
+        raw_streams.extend(raw_res)
 
     native_dubs: list[dict[str, Any]] = []
     http_candidates: list[dict[str, Any]] = []
@@ -1099,7 +1122,7 @@ async def configure_page(request: Request, config_b64: str | None = None) -> Res
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>VieDub AI v7.0 — Oracle Cloud 4-Core / TV Siêu Nhẹ 720p &amp; Rạp /tv</title>
+<title>VieDub AI v8.0 — Miễn Phí Vĩnh Viễn, Siêu Nhẹ 1080p HLS &amp; Rạp /tv</title>
 <style>
   :root {{ --bg:#090d16; --card:#121a2b; --line:#22304d; --text:#eef2ff; --muted:#9fb0d0; --accent:#38bdf8; --ok:#22c55e; }}
   * {{ box-sizing:border-box; }}
@@ -1129,15 +1152,15 @@ async def configure_page(request: Request, config_b64: str | None = None) -> Res
 </head>
 <body>
 <div class="wrap">
-  <h1>🚀 VieDub AI v7.0 — TV Siêu Nhẹ 720p &amp; Rạp Phim /tv</h1>
-  <p class="sub">Đã sửa triệt để lỗi chỉ nghe tiếng Anh (mở khóa audio trong cú bấm + chặn giọng Anh đọc chữ Việt) và tự chuyển sang HLS khi TV không mở được MKV. Chạy trên <b>Oracle Cloud Always Free (4 nhân ARM / 24 GB RAM)</b> sẽ mở khóa chế độ <b>TV Siêu Nhẹ 720p H.264+AAC</b> — 100% TV LG webOS mở phát mượt!</p>
+  <h1>🚀 VieDub AI v8.0 — Siêu Nhẹ 1080p HLS (Miễn Phí, Không Cần Thẻ)</h1>
+  <p class="sub">Tích hợp sẵn nguồn <b>1080p H.264+AAC siêu nhẹ (1–2 Mbps HLS, nhẹ gấp 12× file MKV nặng)</b> — 100% TV LG webOS mở phát mượt, tự ưu tiên phim đã có <b>Thuyết Minh gốc</b>, và tự thuyết minh tiếng Việt AI mượt cho phim chưa có! <b>Không cần thẻ ngân hàng, không cần Oracle Cloud, không cần bật PC!</b></p>
   <div style="margin:12px 0 14px">
-    <a class="btn btn-primary" style="width:auto;margin-top:0;padding:12px 22px" href="/tv">📺 Mở Rạp Phim trên Trình duyệt TV (/tv)</a>
+    <a class="btn btn-primary" style="width:auto;margin-top:0;padding:12px 22px" href="/tv">📺 Mở Rạp Phim Siêu Nhẹ trên Trình duyệt TV (/tv)</a>
   </div>
   <div class="badges">
-    <span class="badge ok">Server: {settings.cpu_cores} vCPU — {'TV Siêu Nhẹ 720p BẬT' if settings.allow_tv720 else 'Chế độ Copy (nâng Oracle để bật 720p)'}</span>
-    <span class="badge ok">Giọng Việt 4 tầng mượt</span>
-    <span class="badge ok">Tự fallback HLS cho TV LG</span>
+    <span class="badge ok">Nguồn Siêu Nhẹ 1–2 Mbps HLS: BẬT</span>
+    <span class="badge ok">0đ • Không cần thẻ • Không cần PC</span>
+    <span class="badge ok">Tự dò TM Gốc + Giọng Việt AI mượt</span>
     <span class="badge">Keep-Alive: {base_url}/healthz</span>
   </div>
 
@@ -1383,10 +1406,11 @@ async def api_status(request: Request) -> Response:
     return JSONResponse(
         {
             "ok": True,
-            "version": "7.0.0",
-            "engine": "vod-hls-v7-oracle-tv720",
+            "version": "8.0.0",
+            "engine": "vod-hls-v8-light1080",
             "cpu_cores": settings.cpu_cores,
             "allow_tv720": settings.allow_tv720,
+            "lightweight_hls_source": "kkphim-h264-1080p",
             "use_range_accel": settings.use_range_accel,
             "max_hls_sessions": settings.max_hls_sessions,
             "hls_segment_seconds": settings.hls_segment_seconds,
@@ -1396,7 +1420,7 @@ async def api_status(request: Request) -> Response:
                 "azure_configured": bool(settings.azure_speech_key),
                 "fpt_configured": bool(settings.fpt_api_key),
             },
-            "service": "VieDub AI v7.0 - Oracle Cloud 4-Core Ready + TV 720p H.264+AAC + Fixed VI Dubbing",
+            "service": "VieDub AI v8.0 - Free Forever Lightweight 1080p H.264+AAC HLS + Zero-Proxy /tv",
             "ffmpeg": bool(find_ffmpeg()),
             "ffprobe": bool(find_ffprobe()),
             "lan_ip": get_lan_ip(),
